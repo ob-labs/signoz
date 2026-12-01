@@ -60,11 +60,17 @@ func traceWindowResponse(meta map[string]any, rows, details []map[string]any) ma
 }
 
 func (b *traceWindowWireBudget) validateEnvelope(meta map[string]any) error {
+	return b.validateEmptyResponse(traceWindowResponse(meta, []map[string]any{}, []map[string]any{}))
+}
+
+func (b *traceWindowWireBudget) validateEmptyResponse(empty map[string]any) error {
+	if b.used > b.limit {
+		return errTraceWindowPayloadBudget
+	}
 	// The fixed reserve covers the actual HTTP success wrapper, metadata, and
 	// empty arrays. Replacing [] with entries adds only the independently paid
 	// object bytes, group framing and commas. Thus the encoded HTTP body cannot
 	// exceed used <= limit, without allocating a full-window encoded copy here.
-	empty := traceWindowResponse(meta, []map[string]any{}, []map[string]any{})
 	encoded, err := traceWindowJSON.Marshal(&render.SuccessResponse{Status: "success", Data: empty})
 	if err != nil {
 		return err

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"github.com/SigNoz/signoz/pkg/errors"
 	"github.com/SigNoz/signoz/pkg/ingest"
 	"io"
 	"math"
@@ -267,6 +268,17 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 		var raw bool
 		p, raw, err = h.traceWindowParams(r)
 		if err == nil {
+			if p.AgentUUID != "" {
+				switch r.Header.Get("X-AIVision-Pricing-Inventory") {
+				case "1":
+					p.PricingInventory = pricingGroups
+					if r.Header.Get("X-AIVision-Pricing-Representation") == "mixed-v1" {
+						p.PricingInventory = pricingMixed
+					}
+				case "observations":
+					p.PricingInventory = pricingObservations
+				}
+			}
 			if action == "metrics-window" {
 				result, err = h.backend.traceMetricsWindow(ctx, org, p, raw)
 			} else {
@@ -375,7 +387,13 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 				}
 				requiredStatistics = values[0]
 			}
-			result, err = h.backend.dirtyTraceSources(ctx, org, space, projectionContext, after, limit, requiredSupplement, requiredStatistics)
+			requiredPricing := r.URL.Query()["required_pricing"]
+			if len(requiredPricing) > 0 && (len(requiredPricing) != 1 || requiredPricing[0] != pricingInventoryContract) {
+				err = errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid required_pricing version")
+				break
+			}
+			requirePricing := len(requiredPricing) > 0
+			result, err = h.backend.dirtyTraceSources(ctx, org, space, projectionContext, after, limit, requiredSupplement, requiredStatistics, requirePricing)
 		}
 	case "page":
 		allowed := map[string]bool{}
@@ -564,7 +582,7 @@ func (s *oceanBaseStore) traceSourceSnapshot(ctx context.Context, org, space, tr
 	}
 	return map[string]any{"supported": true, "source_user_id": sourceUser, "source_agent_product": sourceProduct, "scope_valid": scopeValid, "contract": "native-trace-source-v1", "trace_id": trace, "source_revision": revision, "maintenance_generation": generation, "span_count": count, "min_timestamp": strconv.FormatInt(min, 10), "max_timestamp": strconv.FormatInt(max, 10), "complete": true, "spans": rows}, nil
 }
-func (s *oceanBaseStore) dirtyTraceSources(ctx context.Context, org, space, projectionContext, after string, limit int, requiredSupplement string, requiredStatistics ...string) (any, error) {
+func (s *oceanBaseStore) dirtyTraceSources(ctx context.Context, org, space, projectionContext, after string, limit int, requiredSupplement, requiredStatistics string, requirePricing bool) (any, error) {
 	if requiredSupplement != "" && requiredSupplement != traceMetricsSupplementVersion {
 		return nil, fmt.Errorf("invalid required_supplement version")
 	}
@@ -579,8 +597,8 @@ func (s *oceanBaseStore) dirtyTraceSources(ctx context.Context, org, space, proj
 		return readModelUnsupported(reason), nil
 	}
 	statisticsReady := false
-	if len(requiredStatistics) > 0 && requiredStatistics[0] != "" {
-		if requiredStatistics[0] != traceStatisticsVersion {
+	if requiredStatistics != "" {
+		if requiredStatistics != traceStatisticsVersion {
 			return nil, fmt.Errorf("invalid required_statistics version")
 		}
 		statisticsReady, err = ingest.TraceStatisticsSchemaReady(ctx, tx, s.cfg.TablePrefix)
@@ -611,6 +629,19 @@ func (s *oceanBaseStore) dirtyTraceSources(ctx context.Context, org, space, proj
 		// includes absent JSON paths; JSON null also differs from the version.
 		query += " OR BINARY COALESCE(p.metrics_version_v1,'')<>BINARY ?"
 		args = append(args, requiredSupplement)
+	}
+	if requirePricing {
+		// A present JSON null is a deliberate precision/size decline. It must
+		// not put a source back in the projector's dirty queue on every sweep.
+		ready, err := ingest.TraceProjectionMetricsWindowColumnsReady(ctx, tx, s.cfg.TablePrefix)
+		if err != nil {
+			return nil, err
+		}
+		if ready {
+			query += " OR JSON_CONTAINS(p." + ingest.TraceProjectionRowKeysColumn + ",JSON_QUOTE('_pricingInventoryV1'))=0"
+		} else {
+			query += " OR JSON_CONTAINS_PATH(p.row_json,'one','$._pricingInventoryV1')=0"
+		}
 	}
 	query += ") AND s.trace_id>? ORDER BY BINARY s.trace_id LIMIT ?"
 	args = append(args, after, limit+1)
@@ -1196,17 +1227,31 @@ func (s *oceanBaseStore) readModelPage(ctx context.Context, org string, p native
 		}
 	}
 	listArgs := append(append([]any{}, args...), p.Limit, (p.Page-1)*p.Limit)
-	// Size only the selected page's stored summaries, before fetching/decoding.
-	// LIMIT stays inside the aggregate so off-page rows cannot exhaust the page.
-	var selectedBytes int64
-	sizeQuery := "SELECT COALESCE(SUM(selected_bytes),0) FROM (SELECT OCTET_LENGTH(" + readModelStoredRowJSONSQL(p.MetadataOnly) + ")+OCTET_LENGTH(p.preview_json)+100 AS selected_bytes FROM " + projections + " p WHERE " + where + " ORDER BY " + order + " LIMIT ? OFFSET ?) selected_page"
-	if err := tx.QueryRowContext(ctx, sizeQuery, listArgs...).Scan(&selectedBytes); err != nil {
+	// The stored content length bounds even pages written before pricing facts
+	// were published. Only parse content in SQL when this cheap bound is too
+	// large; keep the same page and snapshot for sizing and fetching.
+	rowSQL := readModelStoredRowJSONSQL(p.MetadataOnly)
+	pageBytes := func(row string) (int64, error) {
+		var size int64
+		query := "SELECT COALESCE(SUM(selected_bytes),0) FROM (SELECT OCTET_LENGTH(" + row + ")+OCTET_LENGTH(p.preview_json)+100 AS selected_bytes FROM " + projections + " p WHERE " + where + " ORDER BY " + order + " LIMIT ? OFFSET ?) selected_page"
+		err := tx.QueryRowContext(ctx, query, listArgs...).Scan(&size)
+		return size, err
+	}
+	selectedBytes, err := pageBytes(rowSQL)
+	if err != nil {
 		return nil, err
+	}
+	if selectedBytes > projectionBatchPayloadLimit && !p.MetadataOnly {
+		rowSQL = withoutPricingInventorySQL(rowSQL)
+		selectedBytes, err = pageBytes(rowSQL)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if selectedBytes < 0 || selectedBytes > projectionBatchPayloadLimit {
 		return readModelUnsupported("projection_page_payload_limit"), nil
 	}
-	rows, err := scanReadModelRows(ctx, tx, "SELECT "+readModelStoredRowJSONSQL(p.MetadataOnly)+" AS row_json,p.preview_json,p.source_revision FROM "+projections+" p WHERE "+where+" ORDER BY "+order+" LIMIT ? OFFSET ?", listArgs...)
+	rows, err := scanReadModelRows(ctx, tx, "SELECT "+rowSQL+" AS row_json,p.preview_json,p.source_revision FROM "+projections+" p WHERE "+where+" ORDER BY "+order+" LIMIT ? OFFSET ?", listArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -1215,6 +1260,9 @@ func (s *oceanBaseStore) readModelPage(ctx context.Context, org string, p native
 		canonical, err := tracePageJSON(row["row_json"])
 		if err != nil {
 			return readModelUnsupported("projection_row_invalid"), nil
+		}
+		if !p.MetadataOnly {
+			delete(canonical, "_pricingInventoryV1")
 		}
 		preview, err := tracePageJSON(row["preview_json"])
 		if err != nil {

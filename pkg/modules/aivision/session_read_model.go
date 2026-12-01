@@ -326,10 +326,7 @@ func sessionPageBatchRows(ctx context.Context, tx *sql.Tx, table, scope string, 
 	}
 	where := scope + " AND (" + strings.Join(clauses, " OR ") + ")"
 	args := append(append([]any{}, scopeArgs...), idArgs...)
-	prunedRow := readModelStoredRowJSONSQL(true)
-	if includeContent {
-		prunedRow = readModelStoredRowJSONSQL(false)
-	}
+	prunedRow := readModelStoredRowJSONSQL(!includeContent)
 	preflight, err := scanReadModelRows(ctx, tx, "SELECT p.session_id,COUNT(*) AS trace_count,COALESCE(SUM(OCTET_LENGTH("+prunedRow+")+OCTET_LENGTH(p.preview_json)+100),0) AS selected_bytes FROM "+table+" p WHERE "+where+" GROUP BY BINARY p.session_id,p.session_id", args...)
 	if err != nil {
 		return nil, "", err
@@ -347,13 +344,30 @@ func sessionPageBatchRows(ctx context.Context, tx *sql.Tx, table, scope string, 
 		if sizeErr != nil {
 			return nil, "", fmt.Errorf("invalid session preflight size")
 		}
-		if selectedBytes < 0 || selectedBytes > sessionPagePayloadLimit-payloadBytes {
+		if selectedBytes < 0 {
 			return nil, "session_page_payload_limit", nil
 		}
-		payloadBytes += selectedBytes
+		if selectedBytes > sessionPagePayloadLimit-payloadBytes {
+			payloadBytes = sessionPagePayloadLimit + 1
+		} else {
+			payloadBytes += selectedBytes
+		}
 	}
 	if len(seen) != len(expected) {
 		return nil, "", fmt.Errorf("incomplete canonical session preflight")
+	}
+	if includeContent && payloadBytes > sessionPagePayloadLimit {
+		// Membership is proven above in this snapshot. Remove private pricing
+		// facts in SQL before sizing and fetching a page whose stored rows would
+		// otherwise exceed the transfer budget.
+		prunedRow = withoutPricingInventorySQL(prunedRow)
+		query := "SELECT COALESCE(SUM(OCTET_LENGTH(" + prunedRow + ")+OCTET_LENGTH(p.preview_json)+100),0) FROM " + table + " p WHERE " + where
+		if err := tx.QueryRowContext(ctx, query, args...).Scan(&payloadBytes); err != nil {
+			return nil, "", err
+		}
+	}
+	if payloadBytes < 0 || payloadBytes > sessionPagePayloadLimit {
+		return nil, "session_page_payload_limit", nil
 	}
 	fetchArgs := append(append([]any{}, matchArgs...), args...)
 	fetchArgs = append(fetchArgs, sessionPageTraceLimit+1)
@@ -495,6 +509,8 @@ func (s *oceanBaseStore) sessionReadModelPage(ctx context.Context, org string, p
 			canonical["ioPreview"], canonical["sourceRevision"] = preview, raw["source_revision"]
 			if p.Keyword == "" {
 				canonical["attributes.gen_ai.input.messages"], canonical["attributes.gen_ai.output.messages"] = nil, nil
+			} else {
+				delete(canonical, "_pricingInventoryV1")
 			}
 			if canonical["session_id"] != sid {
 				return nil, fmt.Errorf("session projection identity mismatch")

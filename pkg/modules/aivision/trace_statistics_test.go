@@ -32,6 +32,22 @@ func TestStatisticsFactsValidateCountsAndExactNumericBounds(t *testing.T) {
 	require.Nil(t, facts, "unrepresentable optional facts must leave canonical publication usable")
 }
 
+func TestNestedPricingGroupsPreserveCanonicalStatisticsReceipt(t *testing.T) {
+	projection := statisticsFixture()
+	expected, err := parseTraceStatistics(projection)
+	require.NoError(t, err)
+	require.NotNil(t, expected)
+	row, err := tracePageJSON(string(projection.Row))
+	require.NoError(t, err)
+	row["_pricingInventoryV1"] = true
+	row["_statistics"].(map[string]any)["_pricingInventoryV1"] = []pricingGroup{{Provider: "p", Model: "m", Values: map[string]string{"billableCalls": "1"}}}
+	projection.Row, err = json.Marshal(row)
+	require.NoError(t, err)
+	got, err := parseTraceStatistics(projection)
+	require.NoError(t, err)
+	require.Equal(t, expected, got)
+}
+
 func TestStatisticsSQLNeverReadsCanonicalDocuments(t *testing.T) {
 	store := &oceanBaseStore{cfg: config{TablePrefix: "test"}}
 	sql, args := store.statisticsRelation("org", nativeListParams{SpaceID: "space", From: 1, To: 2, ProjectionContext: strings.Repeat("b", 64)})

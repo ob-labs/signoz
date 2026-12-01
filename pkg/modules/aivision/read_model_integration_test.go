@@ -64,7 +64,7 @@ func TestOceanBaseTraceReadModel(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, true, result.(map[string]any)["complete"])
 	contextHash := strings.Repeat("a", 64)
-	dirty, err := store.dirtyTraceSources(ctx, org, "scope", contextHash, "", 10, "")
+	dirty, err := store.dirtyTraceSources(ctx, org, "scope", contextHash, "", 10, "", "", false)
 	require.NoError(t, err)
 	require.Len(t, dirty.(map[string]any)["data"], 3)
 	for i := 1; i <= 3; i++ {
@@ -136,10 +136,10 @@ func TestOceanBaseTraceReadModel(t *testing.T) {
 		}
 	})
 	// A new optional metrics supplement must not invalidate ready list rows.
-	legacyDirty, err := store.dirtyTraceSources(ctx, org, "scope", contextHash, "", 10, "")
+	legacyDirty, err := store.dirtyTraceSources(ctx, org, "scope", contextHash, "", 10, "", "", false)
 	require.NoError(t, err)
 	require.Empty(t, legacyDirty.(map[string]any)["data"])
-	upgradeDirty, err := store.dirtyTraceSources(ctx, org, "scope", contextHash, "", 10, traceMetricsSupplementVersion)
+	upgradeDirty, err := store.dirtyTraceSources(ctx, org, "scope", contextHash, "", 10, traceMetricsSupplementVersion, "", false)
 	require.NoError(t, err)
 	require.Len(t, upgradeDirty.(map[string]any)["data"], 3)
 	require.Equal(t, traceMetricsSupplementVersion, upgradeDirty.(map[string]any)["required_supplement"])
@@ -148,7 +148,7 @@ func TestOceanBaseTraceReadModel(t *testing.T) {
 	_, err = db.Exec("UPDATE "+store.readModelTable("trace_projections")+" SET row_json=JSON_SET(row_json,'$._metrics',JSON_OBJECT('version',?)) WHERE org_id=? AND space_id=? AND trace_id=?",
 		traceMetricsSupplementVersion, org, "scope", fmt.Sprintf("%032x", 1))
 	require.NoError(t, err)
-	upgradeDirty, err = store.dirtyTraceSources(ctx, org, "scope", contextHash, "", 10, traceMetricsSupplementVersion)
+	upgradeDirty, err = store.dirtyTraceSources(ctx, org, "scope", contextHash, "", 10, traceMetricsSupplementVersion, "", false)
 	require.NoError(t, err)
 	require.Len(t, upgradeDirty.(map[string]any)["data"], 2)
 	upgradePage, err := store.readModelPage(ctx, org, params)

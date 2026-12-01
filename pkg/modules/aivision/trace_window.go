@@ -16,6 +16,7 @@ import (
 	"github.com/SigNoz/signoz/pkg/ingest"
 )
 
+const publicWindowRowSQL = "JSON_REMOVE(p.row_json,'$._pricingInventoryV1','$._statistics._pricingInventoryV1')"
 const traceWindowContract = "native-trace-window-v1"
 const traceWindowTraceLimit = 50000
 const traceWindowSpanLimit = 500000
@@ -131,6 +132,29 @@ func (s *oceanBaseStore) traceWindowRepresentation(ctx context.Context, org stri
 			return nil, err
 		}
 	}
+	rawScope, rawArgs, err := traceWindowScope(org, p, "r.")
+	if err != nil {
+		return nil, err
+	}
+	if p.PricingInventory != pricingDisabled && p.AgentUUID != "" {
+		if metricsOnly && (p.PricingInventory == pricingMixed || p.PricingInventory == pricingGroups) {
+			result, err := s.pricingInventory(ctx, tx, org, p, scope, args, payloadLimit, useProjection)
+			if err == nil {
+				if err := tx.Commit(); err != nil {
+					return nil, err
+				}
+				return result, nil
+			}
+			if !errors.Is(err, errPricingFallback) && !errors.Is(err, errTraceWindowPayloadBudget) {
+				return nil, err
+			}
+		}
+		filter, filterArgs := s.pricingTraceFilter(scope, args, p)
+		scope += " AND BINARY trace_id" + filter
+		args = append(args, filterArgs...)
+		rawScope += " AND BINARY r.trace_id" + filter
+		rawArgs = append(rawArgs, filterArgs...)
+	}
 	var traceCount, spanCount, payloadBytes int64
 	// Bound the transfer before loading LONGTEXT values into either service.
 	var maximumSpanBytes int64
@@ -148,10 +172,6 @@ func (s *oceanBaseStore) traceWindowRepresentation(ctx context.Context, org stri
 	cleanCount := int64(0)
 	selectedSpanCount := int64(0)
 	wireBudget := newTraceWindowWireBudget(payloadLimit)
-	rawScope, rawArgs, err := traceWindowScope(org, p, "r.")
-	if err != nil {
-		return nil, err
-	}
 	fullRawScope, fullRawArgs := rawScope, rawArgs
 	cleanRelation, cleanArgs := s.windowCleanRelation(org, p)
 	recoveryReason := ""
@@ -200,7 +220,7 @@ func (s *oceanBaseStore) traceWindowRepresentation(ctx context.Context, org stri
 		// It includes all clean physical candidates which the row query carries;
 		// exact escaping/framing is still enforced while collecting either form.
 		var summaryBytes int64
-		query := "SELECT COALESCE(SUM(OCTET_LENGTH(p.row_json)+OCTET_LENGTH(p.preview_json)),0) FROM (" + candidate + ") r JOIN " + cleanRelation
+		query := "SELECT COALESCE(SUM(OCTET_LENGTH(" + publicWindowRowSQL + ")+OCTET_LENGTH(p.preview_json)),0) FROM (" + candidate + ") r JOIN " + cleanRelation
 		values := append(append([]any{}, args...), cleanArgs...)
 		if err := tx.QueryRowContext(ctx, query, values...).Scan(&summaryBytes); err != nil {
 			return nil, err
@@ -215,7 +235,7 @@ func (s *oceanBaseStore) traceWindowRepresentation(ctx context.Context, org stri
 	if useProjection {
 		// r is the distinct raw candidate set, preventing a stale/orphan projection
 		// from inventing rows when source reconciliation is still catching up.
-		columns := "r.trace_id,r.span_count,p.agent_uuid,p.row_json,p.preview_json,p.source_revision"
+		columns := "r.trace_id,r.span_count,p.agent_uuid," + publicWindowRowSQL + " AS row_json,p.preview_json,p.source_revision"
 		if metricsOnly {
 			columns = "r.trace_id,r.span_count,p.agent_uuid,p.row_json,p.source_revision"
 		}
@@ -280,55 +300,10 @@ func (s *oceanBaseStore) traceWindowRepresentation(ctx context.Context, org stri
 		}
 	}
 
-	details := []map[string]any{}
-	rawSpanCount := int64(0)
-	readRaw := func() error {
-		details = []map[string]any{}
-		seenSpans := map[string]bool{}
-		lastID := ""
-		var current []map[string]any
-		rawSpanCount = 0
-		err := scanReadModelRowsEach(ctx, tx, "SELECT "+nativeSpanProjection+" FROM "+s.tracesTable()+" r WHERE "+rawScope+" ORDER BY BINARY trace_id,timestamp,BINARY span_id", rawArgs, func(row map[string]any) error {
-			id, ok := row["trace_id"].(string)
-			sid, sok := row["span_id"].(string)
-			if !ok || !sok || id == "" || sid == "" || seenSpans[id+"/"+sid] {
-				return fmt.Errorf("duplicate or missing raw recovery identity")
-			}
-			seenSpans[id+"/"+sid] = true
-			if id != lastID {
-				if err := wireBudget.addRawGroup(id); err != nil {
-					return err
-				}
-				if lastID != "" {
-					details = append(details, map[string]any{"traceId": lastID, "spans": current})
-				}
-				lastID, current = id, []map[string]any{}
-			}
-			if err := decodeWindowSpan(row); err != nil {
-				return err
-			}
-			if err := compactNativeSpan(row); err != nil {
-				return err
-			}
-			if err := wireBudget.addRow(row); err != nil {
-				return err
-			}
-			rawSpanCount++
-			current = append(current, row)
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-		if lastID != "" {
-			details = append(details, map[string]any{"traceId": lastID, "spans": current})
-		}
-		return nil
-	}
-	err = readRaw()
+	details, rawSpanCount, err := s.readWindowRaw(ctx, tx, rawScope, rawArgs, wireBudget)
 	if errors.Is(err, errTraceWindowPayloadBudget) && useProjection {
 		resetToRaw()
-		err = readRaw()
+		details, rawSpanCount, err = s.readWindowRaw(ctx, tx, rawScope, rawArgs, wireBudget)
 	}
 	if err != nil {
 		return nil, err
@@ -359,6 +334,50 @@ func (s *oceanBaseStore) traceWindowRepresentation(ctx context.Context, org stri
 		return nil, err
 	}
 	return result, nil
+}
+
+func (s *oceanBaseStore) readWindowRaw(ctx context.Context, tx *sql.Tx, rawScope string, rawArgs []any, wireBudget *traceWindowWireBudget) ([]map[string]any, int64, error) {
+	details := []map[string]any{}
+	seenSpans := map[string]bool{}
+	lastID := ""
+	var current []map[string]any
+	var rawSpanCount int64
+	err := scanReadModelRowsEach(ctx, tx, "SELECT "+nativeSpanProjection+" FROM "+s.tracesTable()+" r WHERE "+rawScope+" ORDER BY BINARY trace_id,timestamp,BINARY span_id", rawArgs, func(row map[string]any) error {
+		id, ok := row["trace_id"].(string)
+		sid, sok := row["span_id"].(string)
+		if !ok || !sok || id == "" || sid == "" || seenSpans[id+"/"+sid] {
+			return errors.New("duplicate or missing raw recovery identity")
+		}
+		seenSpans[id+"/"+sid] = true
+		if id != lastID {
+			if err := wireBudget.addRawGroup(id); err != nil {
+				return err
+			}
+			if lastID != "" {
+				details = append(details, map[string]any{"traceId": lastID, "spans": current})
+			}
+			lastID, current = id, []map[string]any{}
+		}
+		if err := decodeWindowSpan(row); err != nil {
+			return err
+		}
+		if err := compactNativeSpan(row); err != nil {
+			return err
+		}
+		if err := wireBudget.addRow(row); err != nil {
+			return err
+		}
+		rawSpanCount++
+		current = append(current, row)
+		return nil
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	if lastID != "" {
+		details = append(details, map[string]any{"traceId": lastID, "spans": current})
+	}
+	return details, rawSpanCount, nil
 }
 
 func decodeWindowSpan(row map[string]any) error {
