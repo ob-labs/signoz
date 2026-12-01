@@ -12,7 +12,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -100,20 +102,35 @@ func TestAgentPricingInventoryLongWindows(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(filepath.Join(oracleDir, fmt.Sprintf("%dd.json", days)), data, 0600))
 	}
+	samples := 0
+	if input := os.Getenv("AIVISION_PRICING_BENCH_SAMPLES"); input != "" {
+		samples, err = strconv.Atoi(input)
+		require.NoError(t, err)
+		require.True(t, samples >= 4 && samples <= 1000)
+		require.NotEmpty(t, os.Getenv("SIGNOZ_TEST_AIVISION_BACKEND"))
+	}
+	noiseSize := 800 * 1024
+	if samples > 0 {
+		noiseSize = 256
+	}
 	var noise []tracePageIntegrationSpan
 	for i := 221; i <= 252; i++ {
 		foreign, _ := f.pair(space, i)
 		foreign.resource["aivision.agent.id"] = "other-agent"
-		foreign.attributes["input"] = strings.Repeat("x", 800*1024)
+		foreign.attributes["input"] = strings.Repeat("x", noiseSize)
 		noise = append(noise, foreign)
 	}
 	f.insert(t, noise)
 	for _, days := range []int{1, 7} {
 		p.From = end.AddDate(0, 0, -days).UnixMilli()
-		p.PricingInventory = false
+		p.PricingInventory = pricingDisabled
 		_, err = store.traceMetricsWindow(ctx, org, p, false)
-		require.ErrorIs(t, err, errTraceWindowPayloadBudget)
-		p.PricingInventory = true
+		if samples > 0 {
+			require.NoError(t, err)
+		} else {
+			require.ErrorIs(t, err, errTraceWindowPayloadBudget)
+		}
+		p.PricingInventory = pricingMixed
 		res, err := store.traceMetricsWindow(ctx, org, p, false)
 		require.NoError(t, err)
 		count := 208
@@ -121,10 +138,60 @@ func TestAgentPricingInventoryLongWindows(t *testing.T) {
 			count = 220
 		}
 		require.Len(t, res.(map[string]any)["raw"], count)
+		p.PricingInventory = pricingGroups
+		legacy, err := store.traceMetricsWindow(ctx, org, p, false)
+		require.NoError(t, err)
+		require.Equal(t, traceMetricsWindowContract, legacy.(map[string]any)["contract"])
 	}
 	if backend := os.Getenv("SIGNOZ_TEST_AIVISION_BACKEND"); backend != "" {
 		h := &handler{backend: store, cfg: cfg, logger: logger}
+		var commits atomic.Int64
+		if os.Getenv("AIVISION_PRICING_CONCURRENT_WRITES") == "1" {
+			require.Positive(t, samples)
+			// Rotate a same-sized value on in-window Spans of the other Agent.
+			// Both readers contend with writes to the same table and time range
+			// while the target Agent and the expected billing results stay fixed.
+			writeCtx, cancel := context.WithCancel(ctx)
+			done := make(chan error, 1)
+			go func() {
+				timer := time.NewTicker(20 * time.Millisecond)
+				defer timer.Stop()
+				for {
+					select {
+					case <-writeCtx.Done():
+						done <- nil
+						return
+					case <-timer.C:
+						n := commits.Load()
+						result, e := db.ExecContext(writeCtx, "UPDATE "+store.tracesTable()+" SET status_message=? WHERE org_id=? AND space_id=? AND trace_id=? AND span_id=?", fmt.Sprintf("bench-%012d", n), org, space, noise[n%int64(len(noise))].traceID, noise[n%int64(len(noise))].spanID)
+						if e != nil {
+							if writeCtx.Err() != nil {
+								e = nil
+							}
+							done <- e
+							return
+						}
+						affected, e := result.RowsAffected()
+						if e != nil || affected != 1 {
+							done <- fmt.Errorf("writer affected %d rows: %v", affected, e)
+							return
+						}
+						commits.Add(1)
+					}
+				}
+			}()
+			defer func() {
+				cancel()
+				require.NoError(t, <-done)
+				require.Positive(t, commits.Load())
+				t.Logf("committed concurrent updates: %d", commits.Load())
+			}()
+		}
 		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/bench/write-count" {
+				fmt.Fprint(w, commits.Load())
+				return
+			}
 			r = r.WithContext(authtypes.NewContextWithClaims(r.Context(), authtypes.Claims{OrgID: org}))
 			h.ReadModel(w, r)
 		}))
@@ -144,14 +211,32 @@ func TestAgentPricingInventoryLongWindows(t *testing.T) {
 		// 64 KiB response budget for both representations of these 207 calls.
 		p.From = f.start.Add(1500 * time.Millisecond).UnixMilli()
 		require.NoError(t, db.QueryRow("SELECT projection_context FROM "+store.readModelTable("trace_projections")+" WHERE org_id=? AND space_id=? LIMIT 1", org, space).Scan(&p.ProjectionContext))
-		p.PricingInventory = false
+		p.PricingInventory = pricingDisabled
 		_, err = store.traceWindowRepresentation(ctx, org, p, false, 64<<10, true)
 		require.ErrorIs(t, err, errTraceWindowPayloadBudget)
-		p.PricingInventory = true
+		p.PricingInventory = pricingMixed
 		result, err := store.traceWindowRepresentation(ctx, org, p, false, 64<<10, true)
 		require.NoError(t, err)
 		aggregate := result.(map[string]any)
 		require.Equal(t, pricingInventoryContract, aggregate["contract"])
 		require.EqualValues(t, 207, aggregate["meta"].(map[string]any)["billableCalls"])
+		p.PricingInventory = pricingGroups
+		legacy, err := store.traceWindowRepresentation(ctx, org, p, false, 64<<10, true)
+		require.NoError(t, err)
+		require.Equal(t, pricingInventoryContract, legacy.(map[string]any)["contract"])
+
+		// Even a clean legacy projection cannot authorize a physically
+		// inconsistent Span. Preserve the evidence for the client's scope check.
+		target, _ := f.pair(space, 2)
+		resource, err := json.Marshal(map[string]string{"aivision.space.id": "wrong", "aivision.agent.id": "agent"})
+		require.NoError(t, err)
+		_, err = db.Exec("UPDATE "+store.tracesTable()+" SET resource_attributes=? WHERE org_id=? AND trace_id=? AND span_id=?", string(resource), org, target.traceID, target.spanID)
+		require.NoError(t, err)
+		p.PricingInventory = pricingMixed
+		mixed, err := store.traceWindowRepresentation(ctx, org, p, false, 64<<10, true)
+		require.NoError(t, err)
+		residual := mixed.(map[string]any)["raw"].([]map[string]any)
+		require.Len(t, residual, 1)
+		require.Equal(t, target.traceID, residual[0]["traceId"])
 	}
 }

@@ -267,7 +267,17 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 		var raw bool
 		p, raw, err = h.traceWindowParams(r)
 		if err == nil {
-			p.PricingInventory = p.AgentUUID != "" && r.Header.Get("X-AIVision-Pricing-Inventory") == "1"
+			if p.AgentUUID != "" {
+				switch r.Header.Get("X-AIVision-Pricing-Inventory") {
+				case "1":
+					p.PricingInventory = pricingGroups
+					if r.Header.Get("X-AIVision-Pricing-Representation") == "mixed-v1" {
+						p.PricingInventory = pricingMixed
+					}
+				case "observations":
+					p.PricingInventory = pricingObservations
+				}
+			}
 			if action == "metrics-window" {
 				result, err = h.backend.traceMetricsWindow(ctx, org, p, raw)
 			} else {

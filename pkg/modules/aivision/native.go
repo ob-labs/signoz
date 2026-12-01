@@ -12,7 +12,7 @@ import (
 )
 
 type nativeListParams struct {
-	PricingInventory  bool
+	PricingInventory  pricingWindowMode
 	ProjectionContext string
 	From              int64
 	To                int64

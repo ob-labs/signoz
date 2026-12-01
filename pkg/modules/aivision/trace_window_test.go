@@ -23,7 +23,7 @@ func expectProjectionMaintenance(mock sqlmock.Sqlmock, enabled bool, lock bool) 
 }
 
 func expectWindowSummaryBytes(mock sqlmock.Sqlmock, count int64) {
-	mock.ExpectQuery("SELECT COALESCE\\(SUM\\(OCTET_LENGTH\\(p.row_json\\)").WillReturnRows(sqlmock.NewRows([]string{"summary_bytes"}).AddRow(count))
+	mock.ExpectQuery("SELECT COALESCE\\(SUM\\(OCTET_LENGTH\\(JSON_REMOVE\\(p.row_json").WillReturnRows(sqlmock.NewRows([]string{"summary_bytes"}).AddRow(count))
 }
 
 func windowTestParams() nativeListParams {
@@ -102,7 +102,7 @@ func TestRecoveryWindowMergesCleanAndDirtyInOneSnapshot(t *testing.T) {
 	expectProjectionMaintenance(mock, true, false)
 	mock.ExpectQuery("SELECT COUNT").WillReturnRows(sqlmock.NewRows([]string{"traces", "spans", "bytes", "max_bytes"}).AddRow(2, 2, 6000, 3000))
 	expectWindowSummaryBytes(mock, 0)
-	mock.ExpectQuery("SELECT r.trace_id,r.span_count,p.agent_uuid,p.row_json").WillReturnRows(sqlmock.NewRows([]string{"trace_id", "span_count", "agent_uuid", "row_json", "preview_json", "source_revision"}).AddRow("abc", 1, "agent", `{"trace_id":"abc","attributes.gen_ai.input.messages":"complete searchable input"}`, `{"input":"bounded"}`, 3))
+	mock.ExpectQuery("SELECT r.trace_id,r.span_count,p.agent_uuid,JSON_REMOVE").WillReturnRows(sqlmock.NewRows([]string{"trace_id", "span_count", "agent_uuid", "row_json", "preview_json", "source_revision"}).AddRow("abc", 1, "agent", `{"trace_id":"abc","attributes.gen_ai.input.messages":"complete searchable input"}`, `{"input":"bounded"}`, 3))
 	mock.ExpectQuery("SELECT trace_id,.*NOT EXISTS").WillReturnRows(addWindowSpan(windowSpanRows(), "def"))
 	mock.ExpectCommit()
 	result, e := s.traceWindow(context.Background(), "org", windowTestParams(), false)
@@ -231,7 +231,7 @@ func TestRecoveryWindowOversizedSummaryPreflightAvoidsLoadingCanonicalRows(t *te
 	mock.ExpectBegin()
 	expectProjectionMaintenance(mock, true, false)
 	mock.ExpectQuery("SELECT COUNT").WillReturnRows(sqlmock.NewRows([]string{"traces", "spans", "bytes", "max_bytes"}).AddRow(2, 2, 6000, 3000))
-	mock.ExpectQuery("SELECT COALESCE\\(SUM\\(OCTET_LENGTH\\(p.row_json\\)").WillReturnRows(sqlmock.NewRows([]string{"summary_bytes"}).AddRow(8192))
+	mock.ExpectQuery("SELECT COALESCE\\(SUM\\(OCTET_LENGTH\\(JSON_REMOVE\\(p.row_json").WillReturnRows(sqlmock.NewRows([]string{"summary_bytes"}).AddRow(8192))
 	mock.ExpectQuery("SELECT trace_id,").WillReturnRows(addWindowSpan(addWindowSpan(windowSpanRows(), "abc"), "def"))
 	mock.ExpectCommit()
 	result, err := store.traceWindowWithPayloadLimit(context.Background(), "org", windowTestParams(), false, traceWindowEnvelopeReserve+4096)
