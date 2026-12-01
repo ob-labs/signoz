@@ -267,6 +267,7 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 		var raw bool
 		p, raw, err = h.traceWindowParams(r)
 		if err == nil {
+			p.PricingInventory = p.AgentUUID != "" && r.Header.Get("X-AIVision-Pricing-Inventory") == "1"
 			if action == "metrics-window" {
 				result, err = h.backend.traceMetricsWindow(ctx, org, p, raw)
 			} else {
@@ -375,7 +376,13 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 				}
 				requiredStatistics = values[0]
 			}
-			result, err = h.backend.dirtyTraceSources(ctx, org, space, projectionContext, after, limit, requiredSupplement, requiredStatistics)
+			requiredPricing := r.URL.Query()["required_pricing"]
+			if len(requiredPricing) > 0 && (len(requiredPricing) != 1 || requiredPricing[0] != pricingInventoryContract) {
+				err = fmt.Errorf("invalid required_pricing version")
+				break
+			}
+			requirePricing := len(requiredPricing) > 0
+			result, err = h.backend.dirtyTraceSources(ctx, org, space, projectionContext, after, limit, requiredSupplement, requiredStatistics, requirePricing)
 		}
 	case "page":
 		allowed := map[string]bool{}
@@ -564,7 +571,7 @@ func (s *oceanBaseStore) traceSourceSnapshot(ctx context.Context, org, space, tr
 	}
 	return map[string]any{"supported": true, "source_user_id": sourceUser, "source_agent_product": sourceProduct, "scope_valid": scopeValid, "contract": "native-trace-source-v1", "trace_id": trace, "source_revision": revision, "maintenance_generation": generation, "span_count": count, "min_timestamp": strconv.FormatInt(min, 10), "max_timestamp": strconv.FormatInt(max, 10), "complete": true, "spans": rows}, nil
 }
-func (s *oceanBaseStore) dirtyTraceSources(ctx context.Context, org, space, projectionContext, after string, limit int, requiredSupplement string, requiredStatistics ...string) (any, error) {
+func (s *oceanBaseStore) dirtyTraceSources(ctx context.Context, org, space, projectionContext, after string, limit int, requiredSupplement, requiredStatistics string, requirePricing bool) (any, error) {
 	if requiredSupplement != "" && requiredSupplement != traceMetricsSupplementVersion {
 		return nil, fmt.Errorf("invalid required_supplement version")
 	}
@@ -579,8 +586,8 @@ func (s *oceanBaseStore) dirtyTraceSources(ctx context.Context, org, space, proj
 		return readModelUnsupported(reason), nil
 	}
 	statisticsReady := false
-	if len(requiredStatistics) > 0 && requiredStatistics[0] != "" {
-		if requiredStatistics[0] != traceStatisticsVersion {
+	if requiredStatistics != "" {
+		if requiredStatistics != traceStatisticsVersion {
 			return nil, fmt.Errorf("invalid required_statistics version")
 		}
 		statisticsReady, err = ingest.TraceStatisticsSchemaReady(ctx, tx, s.cfg.TablePrefix)
@@ -611,6 +618,19 @@ func (s *oceanBaseStore) dirtyTraceSources(ctx context.Context, org, space, proj
 		// includes absent JSON paths; JSON null also differs from the version.
 		query += " OR BINARY COALESCE(p.metrics_version_v1,'')<>BINARY ?"
 		args = append(args, requiredSupplement)
+	}
+	if requirePricing {
+		// A present JSON null is a deliberate precision/size decline. It must
+		// not put a source back in the projector's dirty queue on every sweep.
+		ready, err := ingest.TraceProjectionMetricsWindowColumnsReady(ctx, tx, s.cfg.TablePrefix)
+		if err != nil {
+			return nil, err
+		}
+		if ready {
+			query += " OR JSON_CONTAINS(p." + ingest.TraceProjectionRowKeysColumn + ",JSON_QUOTE('_pricingInventoryV1'))=0"
+		} else {
+			query += " OR JSON_CONTAINS_PATH(p.row_json,'one','$._pricingInventoryV1')=0"
+		}
 	}
 	query += ") AND s.trace_id>? ORDER BY BINARY s.trace_id LIMIT ?"
 	args = append(args, after, limit+1)

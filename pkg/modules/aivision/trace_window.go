@@ -131,6 +131,29 @@ func (s *oceanBaseStore) traceWindowRepresentation(ctx context.Context, org stri
 			return nil, err
 		}
 	}
+	rawScope, rawArgs, err := traceWindowScope(org, p, "r.")
+	if err != nil {
+		return nil, err
+	}
+	if p.PricingInventory && p.AgentUUID != "" {
+		filter, filterArgs := s.pricingTraceFilter(scope, args, p)
+		scope += " AND BINARY trace_id" + filter
+		args = append(args, filterArgs...)
+		rawScope += " AND BINARY r.trace_id" + filter
+		rawArgs = append(rawArgs, filterArgs...)
+		if useProjection && metricsOnly {
+			result, err := s.pricingInventory(ctx, tx, org, p, scope, args, payloadLimit)
+			if err == nil {
+				if err := tx.Commit(); err != nil {
+					return nil, err
+				}
+				return result, nil
+			}
+			if !errors.Is(err, errPricingFallback) && !errors.Is(err, errTraceWindowPayloadBudget) {
+				return nil, err
+			}
+		}
+	}
 	var traceCount, spanCount, payloadBytes int64
 	// Bound the transfer before loading LONGTEXT values into either service.
 	var maximumSpanBytes int64
@@ -148,10 +171,6 @@ func (s *oceanBaseStore) traceWindowRepresentation(ctx context.Context, org stri
 	cleanCount := int64(0)
 	selectedSpanCount := int64(0)
 	wireBudget := newTraceWindowWireBudget(payloadLimit)
-	rawScope, rawArgs, err := traceWindowScope(org, p, "r.")
-	if err != nil {
-		return nil, err
-	}
 	fullRawScope, fullRawArgs := rawScope, rawArgs
 	cleanRelation, cleanArgs := s.windowCleanRelation(org, p)
 	recoveryReason := ""
