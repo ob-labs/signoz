@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"github.com/SigNoz/signoz/pkg/errors"
 	"github.com/SigNoz/signoz/pkg/ingest"
 	"io"
 	"math"
@@ -388,7 +389,7 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 			}
 			requiredPricing := r.URL.Query()["required_pricing"]
 			if len(requiredPricing) > 0 && (len(requiredPricing) != 1 || requiredPricing[0] != pricingInventoryContract) {
-				err = fmt.Errorf("invalid required_pricing version")
+				err = errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid required_pricing version")
 				break
 			}
 			requirePricing := len(requiredPricing) > 0

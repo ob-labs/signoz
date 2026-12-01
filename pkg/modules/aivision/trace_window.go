@@ -346,7 +346,7 @@ func (s *oceanBaseStore) readWindowRaw(ctx context.Context, tx *sql.Tx, rawScope
 		id, ok := row["trace_id"].(string)
 		sid, sok := row["span_id"].(string)
 		if !ok || !sok || id == "" || sid == "" || seenSpans[id+"/"+sid] {
-			return fmt.Errorf("duplicate or missing raw recovery identity")
+			return errors.New("duplicate or missing raw recovery identity")
 		}
 		seenSpans[id+"/"+sid] = true
 		if id != lastID {

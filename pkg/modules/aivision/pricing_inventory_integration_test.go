@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SigNoz/signoz/pkg/errors"
 	"github.com/SigNoz/signoz/pkg/ingest"
 	"github.com/SigNoz/signoz/pkg/types/authtypes"
 	"github.com/SigNoz/signoz/pkg/valuer"
@@ -39,7 +39,7 @@ func TestAgentPricingInventoryLongWindows(t *testing.T) {
 	space := valuer.GenerateUUID().StringValue()
 	cfg := config{TablePrefix: prefix, Enabled: true, QueryTimeout: 45 * time.Second, MaxQueryRange: 31 * 24 * time.Hour, MaxLimit: 500}
 	store := &oceanBaseStore{db: db, cfg: cfg}
-	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	logger := slog.New(slog.DiscardHandler)
 	require.NoError(t, ingest.AddToRouter(mux.NewRouter(), ingest.Config{DSN: dsn, TablePrefix: prefix, OrgID: org, InternalKey: "isolated-pricing-test"}, logger))
 	defer func() {
 		rows, err := db.Query("SELECT table_name FROM information_schema.tables WHERE table_schema=DATABASE() AND LEFT(table_name,?)=?", len(prefix)+1, prefix+"_")
@@ -173,7 +173,7 @@ func TestAgentPricingInventoryLongWindows(t *testing.T) {
 						}
 						affected, e := result.RowsAffected()
 						if e != nil || affected != 1 {
-							done <- fmt.Errorf("writer affected %d rows: %v", affected, e)
+							done <- errors.NewInternalf(errors.CodeInternal, "writer affected %d rows: %v", affected, e)
 							return
 						}
 						commits.Add(1)

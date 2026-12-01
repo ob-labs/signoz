@@ -4,11 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"math/big"
 	"sort"
 	"strings"
+
+	"github.com/SigNoz/signoz/pkg/errors"
 )
 
 // Keep every span of a candidate Trace. Exclude a Trace only if every in-window
@@ -46,7 +46,7 @@ const (
 const mixedPricingInventoryContract = "native-agent-pricing-mixed-v1"
 const pricingInventoryContract = "native-agent-pricing-inventory-v1"
 
-var errPricingFallback = errors.New("pricing facts require the complete scoped snapshot")
+var errPricingFallback = errors.NewInternalf(errors.CodeInternal, "pricing facts require the complete scoped snapshot")
 
 // Classify each candidate once in the read transaction. Only residual IDs
 // need raw Spans; ready Traces never enter a second metrics-window scan.
@@ -89,7 +89,7 @@ func (s *oceanBaseStore) pricingInventory(ctx context.Context, tx *sql.Tx, org s
 			return nil, errTraceWindowResourceBudget
 		}
 		if id == "" || spanCount <= 0 {
-			return nil, fmt.Errorf("invalid pricing candidate")
+			return nil, errors.NewInternalf(errors.CodeInternal, "invalid pricing candidate")
 		}
 		if len(receipt) == 0 || string(receipt) == "null" {
 			if p.PricingInventory == pricingGroups {
@@ -136,7 +136,7 @@ func (s *oceanBaseStore) pricingInventory(ctx context.Context, tx *sql.Tx, org s
 		response = map[string]any{"supported": true, "complete": true, "contract": mixedPricingInventoryContract, "projected": projected, "raw": []map[string]any{}, "traceCount": traces, "spanCount": spans}
 	}
 	if err := budget.validateEmptyResponse(response); err != nil {
-		return nil, fmt.Errorf("pricing inventory: %w", err)
+		return nil, err
 	}
 	projected["groups"] = result
 	if len(residual) == 0 {
@@ -167,12 +167,12 @@ func (s *oceanBaseStore) pricingInventory(ctx context.Context, tx *sql.Tx, org s
 			return nil, err
 		}
 		if len(batch) != n {
-			return nil, fmt.Errorf("incomplete pricing recovery batch")
+			return nil, errors.NewInternalf(errors.CodeInternal, "incomplete pricing recovery batch")
 		}
 		for _, detail := range batch {
 			id := detail["traceId"].(string)
 			if int64(len(detail["spans"].([]map[string]any))) != residual[id] {
-				return nil, fmt.Errorf("inconsistent pricing recovery span count")
+				return nil, errors.NewInternalf(errors.CodeInternal, "inconsistent pricing recovery span count")
 			}
 			delete(residual, id)
 		}
