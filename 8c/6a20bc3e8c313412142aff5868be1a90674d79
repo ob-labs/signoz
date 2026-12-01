@@ -1,0 +1,25 @@
+pkg/modules/aivision/trace_window.go
+  s_60d6b35c840a77::t_7f89921db6b0ab 349
+pkg/modules/aivision/pricing_inventory.go
+  s_60d6b35c840a77::t_7f89921db6b0ab 10-11,49,92,139,170,175
+pkg/modules/aivision/pricing_inventory_integration_test.go
+  s_60d6b35c840a77::t_7f89921db6b0ab 20,42,176
+pkg/modules/aivision/read_model.go
+  s_60d6b35c840a77::t_7f89921db6b0ab 9,392
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8c6a20bc3e8c313412142aff5868be1a90674d79",
+  "prompts": {},
+  "sessions": {
+    "s_60d6b35c840a77": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a22f80-8a5f-7652-980a-712946a6f798",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "Haili Zhang <haili.zhang@outlook.com>"
+    }
+  }
+}
