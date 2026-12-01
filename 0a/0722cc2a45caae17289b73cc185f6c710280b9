@@ -1,0 +1,44 @@
+pkg/modules/aivision/trace_window.go
+  s_60d6b35c840a77::t_9f2440d37d8a98 139-140
+  s_60d6b35c840a77::t_69e6cab1af90ab 303,306
+  s_60d6b35c840a77::t_ae5f5fce7bad01 19,141,152-156,223,238,339-380
+  s_60d6b35c840a77::t_9c6343820d845c 381-382
+pkg/modules/aivision/trace_window_test.go
+  s_60d6b35c840a77::t_46d4490370f92f 26,105,234
+pkg/modules/aivision/read_model.go
+  s_60d6b35c840a77::t_9f2440d37d8a98 270-279
+  s_60d6b35c840a77::t_69e6cab1af90ab 280
+pkg/modules/aivision/testdata/benchmark_agent_pricing.py
+  s_60d6b35c840a77::t_f4274254431057 1-42,47-104
+  s_60d6b35c840a77::t_1ca3d2854ea618 43-46
+pkg/modules/aivision/pricing_inventory.go
+  s_60d6b35c840a77::t_69e6cab1af90ab 109-112,155-164,181,184-228
+  s_60d6b35c840a77::t_ae5f5fce7bad01 10,23-25,46,51-54,59-65,67-69,76-77,79-80,83,91-92,94,98-101,103-104,106,117-119,132,142-154,165-180
+  s_60d6b35c840a77::t_9f2440d37d8a98 37-45,95
+  s_60d6b35c840a77::t_710696756aeb2f 17,20-22,26-27,55-58,66
+  s_60d6b35c840a77::t_63ed5a5c7aa15b 133-138,141,182-183
+pkg/modules/aivision/trace_window_budget.go
+  s_60d6b35c840a77::t_63ed5a5c7aa15b 63-69
+pkg/modules/aivision/native.go
+  s_60d6b35c840a77::t_9f2440d37d8a98 15
+pkg/modules/aivision/pricing_inventory_integration_test.go
+  s_60d6b35c840a77::t_3160276624993e 227-240
+  s_60d6b35c840a77::t_9f2440d37d8a98 126,133,141-144,214,217,223-226
+  s_60d6b35c840a77::t_46d4490370f92f 15,17,105-115,120,128-132,148-189,191-194
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0a0722cc2a45caae17289b73cc185f6c710280b9",
+  "prompts": {},
+  "sessions": {
+    "s_60d6b35c840a77": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a22f80-8a5f-7652-980a-712946a6f798",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "Haili Zhang <haili.zhang@outlook.com>"
+    }
+  }
+}
