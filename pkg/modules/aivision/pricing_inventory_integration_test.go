@@ -92,6 +92,9 @@ func TestAgentPricingInventoryLongWindows(t *testing.T) {
 	f.insert(t, spans)
 	_, err = store.backfillTraceSources(ctx, org, space, 500)
 	require.NoError(t, err)
+	t.Run("receipt_layouts", func(t *testing.T) {
+		checkPricingReceiptLayouts(t, store, org, prefix, f)
+	})
 	oracleDir := t.TempDir()
 	p := nativeListParams{To: end.UnixMilli(), SpaceID: space, AgentProduct: "Codex", AgentUUID: "agent", ProjectionContext: strings.Repeat("a", 64)}
 	for _, days := range []int{1, 7} {
@@ -239,4 +242,109 @@ func TestAgentPricingInventoryLongWindows(t *testing.T) {
 		require.Len(t, residual, 1)
 		require.Equal(t, target.traceID, residual[0]["traceId"])
 	}
+}
+
+func checkPricingReceiptLayouts(t *testing.T, store *oceanBaseStore, org, prefix string, f tracePageIntegrationFixture) {
+	t.Helper()
+	ctx := context.Background()
+	space := valuer.GenerateUUID().StringValue()
+	receipt := func(amount string) []pricingGroup {
+		return []pricingGroup{{Provider: "p", Model: "m", Values: map[string]string{"billableCalls": "1", "knownSubtotal": amount}}}
+	}
+	// Each Trace has a parent before midnight and a child after midnight.
+	// Orphaned nested receipts deliberately carry a different amount.
+	cases := []struct {
+		name    string
+		marker  any
+		nested  any
+		covered bool
+	}{
+		{"legacy", receipt("11"), receipt("999"), true},
+		{"new", true, receipt("22"), true},
+		{"decline", nil, receipt("999"), false},
+		{"missing_receipt", true, nil, false},
+		{"missing_marker", nil, receipt("999"), false},
+		{"string_marker", "true", receipt("999"), false},
+		{"false_marker", false, receipt("999"), false},
+		{"known_empty", true, []pricingGroup{}, true},
+	}
+	f.start = time.Date(2026, 11, 8, 23, 59, 59, 0, time.UTC)
+	var spans []tracePageIntegrationSpan
+	expectedRaw := map[string][]string{}
+	for i, tc := range cases {
+		parent, child := f.pair(space, i+1)
+		if tc.name == "known_empty" {
+			child.attributes = map[string]any{"gen_ai.operation.name": "execute_tool"}
+		}
+		child.start, child.end = f.start.Add(2*time.Second).UnixNano(), f.start.Add(3*time.Second).UnixNano()
+		spans = append(spans, parent, child)
+		if !tc.covered {
+			expectedRaw[parent.traceID] = []string{parent.spanID, child.spanID}
+		}
+	}
+	f.insert(t, spans)
+	_, err := store.backfillTraceSources(ctx, org, space, 100)
+	require.NoError(t, err)
+	p := nativeListParams{From: f.start.UnixMilli(), To: f.start.Add(time.Minute).UnixMilli(), SpaceID: space, User: "subject", AgentProduct: "Codex", AgentUUID: "agent", ProjectionContext: strings.Repeat("a", 64)}
+	generation := integrationProjectionGeneration(t, store.db, prefix)
+	for i, tc := range cases {
+		parent := spans[2*i]
+		stats := map[string]any{"publicCount": 7}
+		if tc.nested != nil {
+			stats["_pricingInventoryV1"] = tc.nested
+		}
+		expectedCalls := 1
+		if tc.name == "known_empty" {
+			expectedCalls = 0
+		}
+		row := map[string]any{"trace_id": parent.traceID, "start_time_unix_nano": fmt.Sprint(parent.start), "_statistics": stats, "usage": map[string]any{"costCoverage": map[string]int{"billableCalls": expectedCalls}}}
+		if tc.name != "missing_marker" {
+			row["_pricingInventoryV1"] = tc.marker
+		}
+		encoded, err := json.Marshal(row)
+		require.NoError(t, err)
+		projection := traceProjection{MaintenanceGeneration: generation, ProjectionContext: p.ProjectionContext, SpaceID: space, TraceID: parent.traceID, SourceRevision: 1, SemanticsVersion: 1, AgentUUID: p.AgentUUID, AgentProduct: p.AgentProduct, UserID: p.User, Period: p.From, NodeCount: 2, Row: encoded, Preview: validProjection().Preview}
+		result, err := store.publishTraceProjection(ctx, org, projection)
+		require.NoError(t, err)
+		require.Equal(t, true, result.(map[string]any)["published"], tc.name)
+	}
+	t.Run("public_window", func(t *testing.T) {
+		result, err := store.traceWindow(ctx, org, p, false)
+		require.NoError(t, err)
+		rows := result.(map[string]any)["rows"].([]map[string]any)
+		require.Len(t, rows, len(cases))
+		for _, row := range rows {
+			require.NotContains(t, row, "_pricingInventoryV1")
+			require.Equal(t, map[string]any{"publicCount": json.Number("7")}, row["_statistics"])
+		}
+	})
+	t.Run("mixed_window", func(t *testing.T) {
+		p.PricingInventory = pricingMixed
+		result, err := store.traceMetricsWindow(ctx, org, p, false)
+		require.NoError(t, err)
+		mixed := result.(map[string]any)
+		require.Equal(t, mixedPricingInventoryContract, mixed["contract"])
+		require.EqualValues(t, len(cases), mixed["traceCount"])
+		require.EqualValues(t, 2*len(cases), mixed["spanCount"])
+		projected := mixed["projected"].(map[string]any)
+		meta := projected["meta"].(map[string]any)
+		require.EqualValues(t, 3, meta["traceCount"])
+		require.EqualValues(t, 6, meta["spanCount"])
+		require.EqualValues(t, 2, meta["billableCalls"])
+		require.Equal(t, []pricingGroup{{Provider: "p", Model: "m", Values: map[string]string{"billableCalls": "2", "knownSubtotal": "33"}}}, projected["groups"])
+		raw := mixed["raw"].([]map[string]any)
+		require.Len(t, raw, len(expectedRaw))
+		for _, trace := range raw {
+			id := trace["traceId"].(string)
+			want, found := expectedRaw[id]
+			require.True(t, found, "unexpected residual Trace %s", id)
+			var ids []string
+			for _, span := range trace["spans"].([]map[string]any) {
+				ids = append(ids, span["span_id"].(string))
+			}
+			require.ElementsMatch(t, want, ids)
+			delete(expectedRaw, id)
+		}
+		require.Empty(t, expectedRaw)
+	})
 }

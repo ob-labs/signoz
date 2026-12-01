@@ -1227,17 +1227,31 @@ func (s *oceanBaseStore) readModelPage(ctx context.Context, org string, p native
 		}
 	}
 	listArgs := append(append([]any{}, args...), p.Limit, (p.Page-1)*p.Limit)
-	// Size only the selected page's stored summaries, before fetching/decoding.
-	// LIMIT stays inside the aggregate so off-page rows cannot exhaust the page.
-	var selectedBytes int64
-	sizeQuery := "SELECT COALESCE(SUM(selected_bytes),0) FROM (SELECT OCTET_LENGTH(" + readModelStoredRowJSONSQL(p.MetadataOnly) + ")+OCTET_LENGTH(p.preview_json)+100 AS selected_bytes FROM " + projections + " p WHERE " + where + " ORDER BY " + order + " LIMIT ? OFFSET ?) selected_page"
-	if err := tx.QueryRowContext(ctx, sizeQuery, listArgs...).Scan(&selectedBytes); err != nil {
+	// The stored content length bounds even pages written before pricing facts
+	// were published. Only parse content in SQL when this cheap bound is too
+	// large; keep the same page and snapshot for sizing and fetching.
+	rowSQL := readModelStoredRowJSONSQL(p.MetadataOnly)
+	pageBytes := func(row string) (int64, error) {
+		var size int64
+		query := "SELECT COALESCE(SUM(selected_bytes),0) FROM (SELECT OCTET_LENGTH(" + row + ")+OCTET_LENGTH(p.preview_json)+100 AS selected_bytes FROM " + projections + " p WHERE " + where + " ORDER BY " + order + " LIMIT ? OFFSET ?) selected_page"
+		err := tx.QueryRowContext(ctx, query, listArgs...).Scan(&size)
+		return size, err
+	}
+	selectedBytes, err := pageBytes(rowSQL)
+	if err != nil {
 		return nil, err
+	}
+	if selectedBytes > projectionBatchPayloadLimit && !p.MetadataOnly {
+		rowSQL = withoutPricingInventorySQL(rowSQL)
+		selectedBytes, err = pageBytes(rowSQL)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if selectedBytes < 0 || selectedBytes > projectionBatchPayloadLimit {
 		return readModelUnsupported("projection_page_payload_limit"), nil
 	}
-	rows, err := scanReadModelRows(ctx, tx, "SELECT "+readModelStoredRowJSONSQL(p.MetadataOnly)+" AS row_json,p.preview_json,p.source_revision FROM "+projections+" p WHERE "+where+" ORDER BY "+order+" LIMIT ? OFFSET ?", listArgs...)
+	rows, err := scanReadModelRows(ctx, tx, "SELECT "+rowSQL+" AS row_json,p.preview_json,p.source_revision FROM "+projections+" p WHERE "+where+" ORDER BY "+order+" LIMIT ? OFFSET ?", listArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -1246,6 +1260,9 @@ func (s *oceanBaseStore) readModelPage(ctx context.Context, org string, p native
 		canonical, err := tracePageJSON(row["row_json"])
 		if err != nil {
 			return readModelUnsupported("projection_row_invalid"), nil
+		}
+		if !p.MetadataOnly {
+			delete(canonical, "_pricingInventoryV1")
 		}
 		preview, err := tracePageJSON(row["preview_json"])
 		if err != nil {

@@ -54,6 +54,51 @@ func TestMetadataTraceCoverageDoesNotRequestJSONLOB(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestTraceContentPageExcludesStoredPricingFacts(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		storedBytes int
+	}{
+		{"small", 512},
+		{"only_private_bytes_over_limit", projectionBatchPayloadLimit + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, mock := sessionPageBatchStore(t, "true")
+			mock.ExpectBegin()
+			expectProjectionMaintenance(mock, true, false)
+			expectProjectionSummaryCapability(mock)
+			mock.ExpectQuery("SELECT complete FROM").WillReturnRows(sqlmock.NewRows([]string{"complete"}).AddRow(true))
+			expectContentCapability(mock, false)
+			mock.ExpectQuery("SELECT COALESCE").WillReturnRows(sqlmock.NewRows([]string{"stale", "boundary", "incomplete"}).AddRow(0, 0, 0))
+			mock.ExpectQuery("SELECT COUNT").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+			stored := "p.content_json_v1"
+			public := "JSON_REMOVE(p.content_json_v1,'$._pricingInventoryV1')"
+			sizeQuery := func(rowSQL string) string {
+				return "SELECT COALESCE.*OCTET_LENGTH\\(" + regexp.QuoteMeta(rowSQL) + ".*LIMIT \\? OFFSET \\?"
+			}
+			mock.ExpectQuery(sizeQuery(stored)).WillReturnRows(sqlmock.NewRows([]string{"bytes"}).AddRow(tc.storedBytes))
+			fetch, row := stored, `{"trace_id":"a","message":"full","_pricingInventoryV1":null}`
+			if tc.storedBytes > projectionBatchPayloadLimit {
+				mock.ExpectQuery(sizeQuery(public)).WillReturnRows(sqlmock.NewRows([]string{"bytes"}).AddRow(200))
+				fetch, row = public, `{"trace_id":"a","message":"full"}`
+			}
+			mock.ExpectQuery("SELECT " + regexp.QuoteMeta(fetch) + " AS row_json").WillReturnRows(sqlmock.NewRows([]string{"row_json", "preview_json", "source_revision"}).AddRow(row, "{}", 1))
+			for range 4 {
+				mock.ExpectQuery("SELECT").WillReturnRows(sqlmock.NewRows([]string{"value", "count"}))
+			}
+			mock.ExpectCommit()
+			result, err := s.readModelPage(context.Background(), "org", sessionReadModelTestParams().nativeListParams)
+			require.NoError(t, err)
+			require.Equal(t, true, result.(map[string]any)["supported"])
+			rows := result.(map[string]any)["data"].([]map[string]any)
+			require.Len(t, rows, 1)
+			require.NotContains(t, rows[0], "_pricingInventoryV1")
+			require.Equal(t, "full", rows[0]["message"])
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
 func TestMetadataSessionCoverageDoesNotRequestJSONLOB(t *testing.T) {
 	db, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherFunc(metadataCoverageMatcher)))
 	require.NoError(t, err)

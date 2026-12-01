@@ -130,6 +130,87 @@ func TestOceanBaseCanonicalSessionReadModel(t *testing.T) {
 	ready, readyErr := ingest.TraceProjectionSummaryColumnsReady(ctx, db, prefix)
 	require.NoError(t, readyErr)
 	require.True(t, ready)
+	t.Run("public Trace and Session content excludes private pricing bytes", func(t *testing.T) {
+		table := store.readModelTable("trace_projections")
+		t.Cleanup(func() {
+			_, err := db.Exec("UPDATE " + table + " SET row_json=JSON_REMOVE(row_json,'$._pricingInventoryV1','$.pagePadding') WHERE user_id='subject'")
+			require.NoError(t, err)
+		})
+		// The stored v1 expression on an upgraded installation retains private
+		// pricing facts. Keep each receipt below the publisher's 64 KiB cap.
+		receipt, err := json.Marshal([]pricingGroup{{Provider: "p", Model: strings.Repeat("m", 48<<10), Values: map[string]string{"billableCalls": "1"}}})
+		require.NoError(t, err)
+		_, err = db.Exec("UPDATE "+table+" SET row_json=JSON_SET(row_json,'$._pricingInventoryV1',JSON_EXTRACT(IF(JSON_UNQUOTE(JSON_EXTRACT(row_json,'$.coverage.billableCalls'))='1',?,'[]'),'$')) WHERE user_id='subject'", string(receipt))
+		require.NoError(t, err)
+
+		session := p
+		session.Keyword, session.SearchType = "needle", "input"
+		checkRows := func(t *testing.T, rows []map[string]any, padding int) {
+			t.Helper()
+			require.Len(t, rows, 6)
+			for _, row := range rows {
+				_, exposesReceipt := row["_pricingInventoryV1"]
+				require.False(t, exposesReceipt, "Trace %v exposed its private receipt", row["trace_id"])
+				input, _ := row["attributes.gen_ai.input.messages"].(string)
+				require.True(t, strings.Contains(input, "CANONICAL_COMPLETE_SENTINEL_"))
+				if padding > 0 {
+					require.Len(t, row["pagePadding"], padding)
+				}
+			}
+		}
+		checkPages := func(name string, padding int, fits bool) {
+			t.Run(name+"/trace", func(t *testing.T) {
+				page, err := store.readModelPage(ctx, org, p.nativeListParams)
+				require.NoError(t, err)
+				if !fits {
+					require.Equal(t, readModelUnsupported("projection_page_payload_limit"), page)
+					return
+				}
+				result := page.(map[string]any)
+				require.Equal(t, true, result["supported"], "%v", result["reason"])
+				checkRows(t, result["data"].([]map[string]any), padding)
+			})
+			t.Run(name+"/session", func(t *testing.T) {
+				page, err := store.sessionReadModelPage(ctx, org, session)
+				require.NoError(t, err)
+				if !fits {
+					require.Equal(t, readModelUnsupported("session_page_payload_limit"), page)
+					return
+				}
+				result := page.(map[string]any)
+				require.Equal(t, true, result["supported"], "%v", result["reason"])
+				var rows []map[string]any
+				for _, group := range result["data"].([]map[string]any) {
+					rows = append(rows, group["traces"].([]map[string]any)...)
+				}
+				checkRows(t, rows, padding)
+			})
+		}
+		checkPages("small", 0, true)
+
+		var publicBytes, storedBytes int
+		sizes := "SELECT SUM(OCTET_LENGTH(JSON_REMOVE(content_json_v1,'$._pricingInventoryV1'))+OCTET_LENGTH(preview_json)+100), SUM(OCTET_LENGTH(content_json_v1)+OCTET_LENGTH(preview_json)+100) FROM " + table + " WHERE user_id='subject'"
+		require.NoError(t, db.QueryRow(sizes).Scan(&publicBytes, &storedBytes))
+		padding := (sessionPagePayloadLimit - publicBytes - (128 << 10)) / 6
+		require.Positive(t, padding)
+		setPadding := func(size int) {
+			_, err := db.Exec("UPDATE "+table+" SET row_json=JSON_SET(row_json,'$.pagePadding',REPEAT('x',?)) WHERE user_id='subject'", size)
+			require.NoError(t, err)
+			require.NoError(t, db.QueryRow(sizes).Scan(&publicBytes, &storedBytes))
+		}
+		setPadding(padding)
+		require.Less(t, publicBytes, sessionPagePayloadLimit)
+		require.Greater(t, storedBytes, sessionPagePayloadLimit)
+		checkPages("only_private_bytes_over_limit", padding, true)
+		padding += 64 << 10
+		setPadding(padding)
+		require.Greater(t, publicBytes, sessionPagePayloadLimit)
+		checkPages("public_bytes_over_limit", padding, false)
+		// Ordinary reads must leave the stored facts available to pricing.
+		var retained int
+		require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM "+table+" WHERE user_id='subject' AND JSON_UNQUOTE(JSON_EXTRACT(row_json,'$._pricingInventoryV1[0].provider'))='p'").Scan(&retained))
+		require.Equal(t, 4, retained)
+	})
 	for i := 1; i <= 7; i++ {
 		_, e := db.Exec("UPDATE "+store.readModelTable("trace_projections")+" SET row_json=JSON_SET(row_json,'$._statistics',?) WHERE trace_id=?", strings.Repeat("removed statistics ", 180000), fmt.Sprintf("%032x", i))
 		require.NoError(t, e)

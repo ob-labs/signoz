@@ -97,6 +97,9 @@ func parseTraceStatistics(p traceProjection) (*statisticsFacts, error) {
 	if len(row.Statistics) == 0 || string(row.Statistics) == "null" {
 		return nil, nil
 	}
+	// The publisher hashes the canonical statistics fields before attaching
+	// optional private pricing groups for storage. Read the typed fields and
+	// preserve their receipt when rebuilding the statistics tables.
 	var facts statisticsFacts
 	decoder := json.NewDecoder(strings.NewReader(string(row.Statistics)))
 	decoder.UseNumber()

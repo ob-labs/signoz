@@ -1,6 +1,7 @@
 package aivision
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -62,8 +63,14 @@ func (s *oceanBaseStore) pricingInventory(ctx context.Context, tx *sql.Tx, org s
 	if useProjection {
 		relation, cleanArgs := s.windowCleanRelation(org, p)
 		joined, predicate, _ := strings.Cut(relation, " WHERE ")
-		facts := "JSON_EXTRACT(p.row_json,'$._pricingInventoryV1')"
-		query = columns + "CASE WHEN OCTET_LENGTH(" + facts + ")<=65536 THEN " + facts + " END,JSON_UNQUOTE(JSON_EXTRACT(p.row_json,'$.usage.costCoverage.billableCalls'))" + from + " LEFT JOIN (" + joined + ") ON (" + predicate + " AND r.pricing_valid=TRUE AND p.node_count=r.span_count AND r.starts=r.span_count AND BINARY p.agent_uuid=BINARY ? AND r.first_start>=? AND r.last_start<?)"
+		// New publishers keep groups with private statistics so existing STORED
+		// public-content columns stay small. Only the JSON boolean true selects
+		// the nested receipt. Older top-level arrays and explicit null declines
+		// keep their original meaning; a JSON string "true" is quoted on cast.
+		legacy := "JSON_EXTRACT(p.row_json,'$._pricingInventoryV1')"
+		nested := "JSON_EXTRACT(p.row_json,'$._statistics._pricingInventoryV1')"
+		facts := "CASE WHEN BINARY " + legacy + "=BINARY 'true' THEN CASE WHEN OCTET_LENGTH(" + nested + ")<=65536 THEN " + nested + " END WHEN OCTET_LENGTH(" + legacy + ")<=65536 THEN " + legacy + " END"
+		query = columns + facts + ",JSON_UNQUOTE(JSON_EXTRACT(p.row_json,'$.usage.costCoverage.billableCalls'))" + from + " LEFT JOIN (" + joined + ") ON (" + predicate + " AND r.pricing_valid=TRUE AND p.node_count=r.span_count AND r.starts=r.span_count AND BINARY p.agent_uuid=BINARY ? AND r.first_start>=? AND r.last_start<?)"
 		values = append(values, cleanArgs...)
 		values = append(values, p.AgentUUID, p.From*1000000, p.To*1000000)
 	}
@@ -91,7 +98,10 @@ func (s *oceanBaseStore) pricingInventory(ctx context.Context, tx *sql.Tx, org s
 		if id == "" || spanCount <= 0 {
 			return nil, errors.NewInternalf(errors.CodeInternal, "invalid pricing candidate")
 		}
-		if len(receipt) == 0 || string(receipt) == "null" {
+		// A missing or invalid storage marker cannot establish this Trace's
+		// pricing groups. Recover its spans without discarding valid neighbours.
+		receipt = bytes.TrimSpace(receipt)
+		if len(receipt) == 0 || receipt[0] != '[' {
 			if p.PricingInventory == pricingGroups {
 				return nil, errPricingFallback
 			}

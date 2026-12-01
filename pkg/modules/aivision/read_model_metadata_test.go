@@ -53,3 +53,18 @@ func TestCanonicalMetadataProjectionDropsGiantUnknownSDKAttributes(t *testing.T)
 		require.NotContains(t, compact, field)
 	}
 }
+
+func TestLegacyContentProjectionHidesPrivatePricingFacts(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	require.NoError(t, err)
+	defer db.Close()
+
+	for _, receipt := range []string{`[{"provider":"p","model":"m","values":{"billableCalls":"1"}}]`, "true", "null"} {
+		row := `{"trace_id":"abc","usage":{"total":2},"attributes.gen_ai.input.messages":"full input","_traceTags":["tag"],"_metrics":{},"_statistics":{"visible":3,"_pricingInventoryV1":[{}]},"_pricingInventoryV1":` + receipt + "}"
+		var selected string
+		require.NoError(t, db.QueryRow("SELECT "+readModelRowJSONSQL(false)+" FROM (SELECT ? AS row_json) p", row).Scan(&selected))
+		require.JSONEq(t, `{"trace_id":"abc","usage":{"total":2},"attributes.gen_ai.input.messages":"full input","_traceTags":["tag"]}`, selected)
+		require.NoError(t, db.QueryRow("SELECT "+publicWindowRowSQL+" FROM (SELECT ? AS row_json) p", row).Scan(&selected))
+		require.JSONEq(t, `{"trace_id":"abc","usage":{"total":2},"attributes.gen_ai.input.messages":"full input","_traceTags":["tag"],"_metrics":{},"_statistics":{"visible":3}}`, selected)
+	}
+}

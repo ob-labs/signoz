@@ -16,7 +16,7 @@ import (
 	"github.com/SigNoz/signoz/pkg/ingest"
 )
 
-const publicWindowRowSQL = "JSON_REMOVE(p.row_json,'$._pricingInventoryV1')"
+const publicWindowRowSQL = "JSON_REMOVE(p.row_json,'$._pricingInventoryV1','$._statistics._pricingInventoryV1')"
 const traceWindowContract = "native-trace-window-v1"
 const traceWindowTraceLimit = 50000
 const traceWindowSpanLimit = 500000

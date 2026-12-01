@@ -5,6 +5,7 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -15,22 +16,36 @@ import (
 )
 
 func TestSessionContentMatchKeepsCompleteIOForPythonVerification(t *testing.T) {
+	t.Run("small", func(t *testing.T) { checkSessionContentPage(t, 4096) })
+	t.Run("only_private_bytes_over_limit", func(t *testing.T) { checkSessionContentPage(t, sessionPagePayloadLimit+1) })
+}
+
+func checkSessionContentPage(t *testing.T, storedBytes int) {
+	t.Helper()
 	s, mock := sessionPageBatchStore(t, "true")
 	p := sessionReadModelTestParams()
 	p.Keyword, p.SearchType = "tail-only-needle", "input"
 	sessionPageBatchExpectPage(mock, sqlmock.NewRows([]string{"session_id", "trace_count", "last_activity"}).AddRow("s", 1, 150), 1, true)
-	mock.ExpectQuery(`SELECT p\.session_id,COUNT`).WillReturnRows(sqlmock.NewRows([]string{"session_id", "trace_count", "selected_bytes"}).AddRow("s", 1, 4096))
+	mock.ExpectQuery(`SELECT p\.session_id,COUNT.*OCTET_LENGTH\(p\.content_json_v1`).WillReturnRows(sqlmock.NewRows([]string{"session_id", "trace_count", "selected_bytes"}).AddRow("s", 1, storedBytes))
 	input := strings.Repeat("prefix ", 200) + "tail-only-needle"
 	row := map[string]any{"trace_id": "01", "name": "turn", "userId": "owner", "session_id": "s", "environment": "prod", "environmentSource": "root-span-resource-v1", "start_time_unix_nano": "100000000", "end_time_unix_nano": "101000000", "duration_ms": 1, "status_code": 1, "span_count": 1, "usage": map[string]any{"total": 0}, "coverage": map[string]any{}, "reportedUsage": map[string]any{}, "rootObservationId": "root", "rootSelectionReason": "root_span", "missingParentIds": []string{}, "_traceTags": []string{}, "_sceneValues": []string{}, "resource.attributes.aivision.agent.id": "agent", "resource.attributes.aivision.space.id": "space", "attributes.gen_ai.input.messages": input, "attributes.gen_ai.output.messages": "full answer"}
+	fetch := "p.content_json_v1"
+	if storedBytes > sessionPagePayloadLimit {
+		fetch = "JSON_REMOVE(p.content_json_v1,'$._pricingInventoryV1')"
+		mock.ExpectQuery("SELECT COALESCE.*OCTET_LENGTH\\(" + regexp.QuoteMeta(fetch)).WillReturnRows(sqlmock.NewRows([]string{"bytes"}).AddRow(4096))
+	} else {
+		row["_pricingInventoryV1"] = []pricingGroup{{Provider: "p", Model: "m", Values: map[string]string{"billableCalls": "1"}}}
+	}
 	encoded, err := json.Marshal(row)
 	require.NoError(t, err)
 	preview := `{"version":"native-trace-preview-v1","complete":true,"input":"bounded prefix","output":"bounded answer","inputTruncated":true,"outputTruncated":true,"rootObservationId":"root"}`
-	mock.ExpectQuery(`SELECT p\.session_id AS session_id`).WillReturnRows(sqlmock.NewRows([]string{"session_id", "trace_id", "row_json", "preview_json", "source_revision", "matched"}).AddRow("s", "01", string(encoded), preview, 7, 1))
+	mock.ExpectQuery("SELECT p.session_id AS session_id,p.trace_id AS trace_id," + regexp.QuoteMeta(fetch) + " AS row_json").WillReturnRows(sqlmock.NewRows([]string{"session_id", "trace_id", "row_json", "preview_json", "source_revision", "matched"}).AddRow("s", "01", string(encoded), preview, 7, 1))
 	sessionPageBatchExpectFacets(mock, 0)
 	mock.ExpectCommit()
 	result, err := s.sessionReadModelPage(context.Background(), "org", p)
 	require.NoError(t, err)
 	trace := result.(map[string]any)["data"].([]map[string]any)[0]["traces"].([]map[string]any)[0]
+	require.NotContains(t, trace, "_pricingInventoryV1")
 	require.True(t, strings.HasSuffix(trace["attributes.gen_ai.input.messages"].(string), "tail-only-needle"))
 	require.Equal(t, input, trace["attributes.gen_ai.input.messages"])
 	require.Equal(t, "full answer", trace["attributes.gen_ai.output.messages"])
