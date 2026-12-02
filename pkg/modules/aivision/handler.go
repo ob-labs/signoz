@@ -209,6 +209,13 @@ func (h *handler) SpanBatch(response http.ResponseWriter, request *http.Request)
 	}
 	params.TraceID = strings.TrimSpace(payload.TraceID)
 	params.SpanIDs = uniqueNativeIDs(payload.SpanIDs)
+	for _, filter := range payload.Filters {
+		if nativeFilterDimension(filter.Field) == "" {
+			writeAPIError(response, http.StatusBadRequest, "bad_data", "unsupported span filter field")
+			return
+		}
+	}
+	params.Filters = payload.Filters
 	if params.TraceID == "" {
 		writeAPIError(response, http.StatusBadRequest, "bad_data", "trace_id must not be empty")
 		return
@@ -259,6 +266,7 @@ func (h *handler) TraceDetail(response http.ResponseWriter, request *http.Reques
 		writeAPIError(response, http.StatusBadRequest, "bad_data", err.Error())
 		return
 	}
+	params.TraceOutline = request.URL.Query().Get("view") == "outline"
 	if !acquireTraceQuery(response) {
 		return
 	}
@@ -268,6 +276,10 @@ func (h *handler) TraceDetail(response http.ResponseWriter, request *http.Reques
 	result, err := h.backend.getTraceDetail(ctx, orgID, traceID, params)
 	if err != nil {
 		h.writeBackendError(response, err)
+		return
+	}
+	if params.TraceOutline {
+		writeJSON(response, http.StatusOK, result)
 		return
 	}
 	if request.URL.Query().Get("media_view") != "1" {

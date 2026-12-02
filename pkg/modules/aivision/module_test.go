@@ -5,19 +5,61 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	cmock "github.com/SigNoz/clickhouse-go-mock"
 	"github.com/SigNoz/signoz/pkg/telemetrystore"
+	"github.com/stretchr/testify/require"
 )
 
 type nativeJSONTestStore struct {
 	telemetrystore.TelemetryStore
-	rows telemetrystore.Rows
+	rows       telemetrystore.Rows
+	checkQuery func(string, []any)
 }
 
-func (s nativeJSONTestStore) QueryContext(context.Context, string, ...any) (telemetrystore.Rows, error) {
+func (s nativeJSONTestStore) QueryContext(_ context.Context, query string, args ...any) (telemetrystore.Rows, error) {
+	if s.checkQuery != nil {
+		s.checkQuery(query, args)
+	}
 	return s.rows, nil
+}
+
+func TestTraceOutlineReadsBoundedMetadataAndKeepsTheParentAndScope(t *testing.T) {
+	columns := []cmock.ColumnType{
+		{Name: "trace_id", Type: "String"}, {Name: "span_id", Type: "String"},
+		{Name: "parent_span_id", Type: "String"}, {Name: "resource_attributes", Type: "String"},
+		{Name: "attributes", Type: "String"},
+	}
+	rows := telemetrystore.AdaptClickHouseRows(telemetrystore.WrapRows(cmock.NewRows(columns, [][]any{
+		{"trace-a", "span-a", "parent-a", `{"aivision.space.id":"space-a","aivision.agent.id":"agent-a"}`, `{"langfuse.internal.is_app_root":"true"}`},
+	})), nil)
+	store := oceanBaseStore{
+		cfg: config{TablePrefix: "test", MaxLimit: 10000},
+		telemetryStore: nativeJSONTestStore{rows: rows, checkQuery: func(query string, args []any) {
+			projection, _, found := strings.Cut(query, "\n\tFROM")
+			require.True(t, found)
+			require.Contains(t, projection, "parent_span_id")
+			require.Contains(t, projection, "langfuse.internal.is_app_root")
+			require.NotContains(t, projection, "payload")
+			require.NotContains(t, projection, "observation.input")
+			require.Contains(t, query, "LIMIT 4097")
+			require.Contains(t, args, "space-a")
+			require.Contains(t, args, "agent-a")
+			require.Contains(t, args, "trace-a")
+		}},
+	}
+	result, err := store.getTraceDetail(context.Background(), "org-a", "trace-a", nativeListParams{
+		From: 1790812800000, To: 1790816400000, SpaceID: "space-a", TraceOutline: true,
+		Filters: []nativeFilter{{Field: "resource.attributes.aivision.agent.id", Op: "=", Value: "agent-a"}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "outline", result.View)
+	require.Equal(t, "trace-a", result.TraceID)
+	require.Len(t, result.Spans, 1)
+	require.Equal(t, "parent-a", result.Spans[0]["parent_span_id"])
+	require.Equal(t, map[string]any{"aivision.space.id": "space-a", "aivision.agent.id": "agent-a"}, result.Spans[0]["resource"])
 }
 
 func queryNativeJSON(t *testing.T, columns []string, values []any) map[string]any {

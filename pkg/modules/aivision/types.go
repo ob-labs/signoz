@@ -30,6 +30,7 @@ type nativeTraceDetailResponse struct {
 	TraceID   string           `json:"traceId"`
 	SessionID any              `json:"sessionId"`
 	Spans     []map[string]any `json:"spans"`
+	View      string           `json:"view,omitempty"`
 }
 
 type nativeSessionListResponse struct {
@@ -47,15 +48,16 @@ type nativeSessionDetailResponse struct {
 }
 
 type nativeBatchRequest struct {
-	From         int64    `json:"from"`
-	To           int64    `json:"to"`
-	User         string   `json:"user"`
-	SpaceID      string   `json:"space_id"`
-	AgentProduct string   `json:"agent_product"`
-	TraceID      string   `json:"trace_id"`
-	TraceIDs     []string `json:"trace_ids"`
-	SessionIDs   []string `json:"session_ids"`
-	SpanIDs      []string `json:"span_ids"`
+	From         int64          `json:"from"`
+	To           int64          `json:"to"`
+	User         string         `json:"user"`
+	SpaceID      string         `json:"space_id"`
+	AgentProduct string         `json:"agent_product"`
+	TraceID      string         `json:"trace_id"`
+	TraceIDs     []string       `json:"trace_ids"`
+	SessionIDs   []string       `json:"session_ids"`
+	SpanIDs      []string       `json:"span_ids"`
+	Filters      []nativeFilter `json:"filters"`
 }
 
 type nativeIOItem struct {

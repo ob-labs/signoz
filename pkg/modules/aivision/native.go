@@ -42,6 +42,7 @@ type nativeListParams struct {
 	MetadataOnly      bool
 	TokenNullsLast    bool
 	SpansOnly         bool
+	TraceOutline      bool
 }
 
 const nativeSpanProjection = `trace_id,
@@ -66,6 +67,42 @@ const nativeSpanProjection = `trace_id,
 	events,
 	links,
 	payload`
+
+const maxTraceOutlineSpans = 4096
+const maxTraceOutlineBytes = 16 * 1024 * 1024
+
+// The outline selects only bounded scalar attributes from the stored JSON
+// columns. Input, output, media, events and raw payload stay in storage.
+var nativeTraceOutlineProjection = `trace_id, span_id, parent_span_id,
+	span_name AS name, span_kind AS kind, status_code,
+	LEFT(status_message, 512) AS status_message,
+	start_time_unix_nano, end_time_unix_nano, duration_nano,
+	service_name, scope_name, scope_version,
+	user_id, space_id, agent_product, session_id, ` +
+	traceOutlineFields("resource_attributes", []string{
+		"aivision.space.id", "aivision.agent.id", "ant.agent.env",
+		"service.name", "telemetry.sdk.name",
+	}) + ", " +
+	traceOutlineFields("attributes", []string{
+		"langfuse.observation.type", "langfuse.trace.id", "langfuse.session.id",
+		"langfuse.internal.is_app_root", "langfuse.internal.as_root",
+		"gen_ai.span.kind", "gen_ai.operation.name", "gen_ai.request.model",
+		"gen_ai.response.model", "langfuse.observation.model.name", "gen_ai.tool.name",
+		"gen_ai.tool.call.name", "agentic.tool.type", "agentic.tool.raw_name",
+		"gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens", "gen_ai.usage.total_tokens",
+		"gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.cache_creation.input_tokens",
+		"powercontext.operation", "powercontext.context.status",
+	})
+
+func traceOutlineFields(column string, keys []string) string {
+	args := make([]string, 0, 2*len(keys))
+	for _, key := range keys {
+		value := fmt.Sprintf("JSON_EXTRACT(%s, '$.\"%s\"')", column, key)
+		scalar := fmt.Sprintf("CASE WHEN JSON_TYPE(%s) IN ('STRING','INTEGER','DOUBLE','BOOLEAN') AND OCTET_LENGTH(JSON_UNQUOTE(%s)) <= 512 THEN JSON_UNQUOTE(%s) END", value, value, value)
+		args = append(args, "'"+key+"'", scalar)
+	}
+	return "JSON_OBJECT(" + strings.Join(args, ", ") + ") AS " + column
+}
 
 func (store *oceanBaseStore) listTraces(ctx context.Context, orgID string, params nativeListParams) (nativeTraceListResponse, error) {
 	where, args, err := nativeTraceWhere(orgID, params)
@@ -132,8 +169,14 @@ func (store *oceanBaseStore) getTraceDetail(ctx context.Context, orgID, traceID 
 	if err != nil {
 		return nativeTraceDetailResponse{}, err
 	}
-	query := `SELECT ` + nativeSpanProjection + `
-	FROM ` + store.tracesTable() + ` WHERE ` + where + ` ORDER BY timestamp ASC`
+	projection := nativeSpanProjection
+	limit := ""
+	if params.TraceOutline {
+		projection = nativeTraceOutlineProjection
+		limit = fmt.Sprintf(" LIMIT %d", maxTraceOutlineSpans+1)
+	}
+	query := `SELECT ` + projection + `
+	FROM ` + store.tracesTable() + ` WHERE ` + where + ` ORDER BY timestamp ASC` + limit
 	rows, err := store.queryRows(ctx, query, args...)
 	if err != nil {
 		return nativeTraceDetailResponse{}, err
@@ -141,7 +184,11 @@ func (store *oceanBaseStore) getTraceDetail(ctx context.Context, orgID, traceID 
 	if len(rows) == 0 {
 		return nativeTraceDetailResponse{}, errNotFound
 	}
+	if params.TraceOutline && len(rows) > maxTraceOutlineSpans {
+		return nativeTraceDetailResponse{}, errTraceWindowPayloadBudget
+	}
 	var sessionID any
+	var outlineBytes int
 	for _, row := range rows {
 		if sessionID == nil && row["session_id"] != nil && fmt.Sprint(row["session_id"]) != "" {
 			sessionID = row["session_id"]
@@ -150,8 +197,22 @@ func (store *oceanBaseStore) getTraceDetail(ctx context.Context, orgID, traceID 
 			row["resource"] = resource
 		}
 		normalizeNativeSpan(row)
+		if params.TraceOutline {
+			size, err := encodedSpanBytes(row)
+			if err != nil {
+				return nativeTraceDetailResponse{}, err
+			}
+			outlineBytes += size
+			if outlineBytes > maxTraceOutlineBytes {
+				return nativeTraceDetailResponse{}, errTraceWindowPayloadBudget
+			}
+		}
 	}
-	return nativeTraceDetailResponse{TraceID: traceID, SessionID: sessionID, Spans: rows}, nil
+	result := nativeTraceDetailResponse{TraceID: traceID, SessionID: sessionID, Spans: rows}
+	if params.TraceOutline {
+		result.View = "outline"
+	}
+	return result, nil
 }
 
 func (store *oceanBaseStore) listSessions(ctx context.Context, orgID string, params nativeListParams) (nativeSessionListResponse, error) {
