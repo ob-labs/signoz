@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/SigNoz/signoz/pkg/errors"
 )
 
 type nativeListParams struct {
@@ -208,7 +210,7 @@ func (store *oceanBaseStore) listTraces(ctx context.Context, orgID string, param
 
 func (store *oceanBaseStore) getTraceSpanCount(ctx context.Context, orgID, traceID string, params nativeListParams) (nativeTraceCountResponse, error) {
 	if strings.TrimSpace(traceID) == "" || len(traceID) > 255 {
-		return nativeTraceCountResponse{}, fmt.Errorf("invalid traceID")
+		return nativeTraceCountResponse{}, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid traceID")
 	}
 	params.TraceID = traceID
 	where, args, err := nativeTraceWhere(orgID, params)
