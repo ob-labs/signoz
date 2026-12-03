@@ -13,6 +13,7 @@ import (
 
 	"github.com/SigNoz/signoz/pkg/errors"
 	"github.com/SigNoz/signoz/pkg/http/render"
+	"github.com/SigNoz/signoz/pkg/ingest"
 	"github.com/SigNoz/signoz/pkg/types/authtypes"
 	"github.com/SigNoz/signoz/pkg/valuer"
 )
@@ -267,6 +268,7 @@ func (h *handler) TraceDetail(response http.ResponseWriter, request *http.Reques
 		return
 	}
 	params.TraceOutline = request.URL.Query().Get("view") == "outline"
+	params.TracePreview = request.URL.Query().Get("view") == "preview"
 	if !acquireTraceQuery(response) {
 		return
 	}
@@ -292,6 +294,17 @@ func (h *handler) TraceDetail(response http.ResponseWriter, request *http.Reques
 		return
 	}
 	if request.URL.Query().Get("media_view") != "1" {
+		if params.TracePreview {
+			// The preview budget covers the stored trace, not separately stored
+			// originals. Keep those blobs on the explicit raw detail path.
+			for _, span := range result.Spans {
+				attrs, _ := span["attributes"].(map[string]any)
+				if originals, _ := attrs[ingest.MediaOriginalsAttribute].(map[string]any); len(originals) != 0 {
+					h.writeBackendError(response, errTraceWindowPayloadBudget)
+					return
+				}
+			}
+		}
 		if err := h.backend.restoreTraceMedia(ctx, orgID, result.Spans); err != nil {
 			h.writeBackendError(response, err)
 			return

@@ -27,10 +27,11 @@ type nativeTraceListResponse struct {
 }
 
 type nativeTraceDetailResponse struct {
-	TraceID   string           `json:"traceId"`
-	SessionID any              `json:"sessionId"`
-	Spans     []map[string]any `json:"spans"`
-	View      string           `json:"view,omitempty"`
+	TraceID              string           `json:"traceId"`
+	SessionID            any              `json:"sessionId"`
+	Spans                []map[string]any `json:"spans"`
+	View                 string           `json:"view,omitempty"`
+	FullPreviewAvailable bool             `json:"fullPreviewAvailable,omitempty"`
 }
 
 type nativeTraceCountResponse struct {

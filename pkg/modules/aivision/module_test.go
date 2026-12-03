@@ -2,10 +2,12 @@ package aivision
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -20,11 +22,15 @@ type nativeJSONTestStore struct {
 	telemetrystore.TelemetryStore
 	rows       telemetrystore.Rows
 	checkQuery func(string, []any)
+	selectRows func(string, []any) telemetrystore.Rows
 }
 
 func (s nativeJSONTestStore) QueryContext(_ context.Context, query string, args ...any) (telemetrystore.Rows, error) {
 	if s.checkQuery != nil {
 		s.checkQuery(query, args)
+	}
+	if s.selectRows != nil {
+		return s.selectRows(query, args), nil
 	}
 	return s.rows, nil
 }
@@ -33,11 +39,11 @@ func TestTraceOutlineReadsBoundedMetadataAndKeepsTheParentAndScope(t *testing.T)
 	columns := []cmock.ColumnType{
 		{Name: "trace_id", Type: "String"}, {Name: "span_id", Type: "String"},
 		{Name: "parent_span_id", Type: "String"}, {Name: "resource_attributes", Type: "String"},
-		{Name: "attributes", Type: "String"},
+		{Name: "attributes", Type: "String"}, {Name: "preview_source_bytes", Type: "Int64"},
 	}
 	rows := telemetrystore.AdaptClickHouseRows(telemetrystore.WrapRows(cmock.NewRows(columns, [][]any{
 		{"trace-a", "span-a", "parent-a", `{"aivision.space.id":"space-a","aivision.agent.id":"agent-a"}`,
-			`{"langfuse.internal.is_app_root":"true","langfuse.observation.level":"ERROR","langfuse.observation.status_message":"Tool failed","langfuse.observation.usage_details":"{\"input\":1}","langfuse.observation.cost_details":"{\"total\":0.1}","aivision.billing.mode":"subscription","gen_ai.request.model":null}`},
+			`{"langfuse.internal.is_app_root":"true","langfuse.observation.level":"ERROR","langfuse.observation.status_message":"Tool failed","langfuse.observation.usage_details":"{\"input\":1}","langfuse.observation.cost_details":"{\"total\":0.1}","aivision.billing.mode":"subscription","gen_ai.request.model":null}`, int64(maxTracePreviewSourceBytes)},
 	})), nil)
 	store := oceanBaseStore{
 		cfg: config{TablePrefix: "test", MaxLimit: 10000},
@@ -58,7 +64,8 @@ func TestTraceOutlineReadsBoundedMetadataAndKeepsTheParentAndScope(t *testing.T)
 			require.Contains(t, projection, "IN ('OBJECT','STRING')")
 			require.Contains(t, projection, "<= 4096")
 			require.NotContains(t, projection, "JSON_EXTRACT")
-			require.NotContains(t, projection, "payload")
+			require.Contains(t, projection, nativeSpanSourceBytesSQL()+" AS preview_source_bytes")
+			require.NotContains(t, strings.Replace(projection, nativeSpanSourceBytesSQL(), "", 1), "payload")
 			require.NotContains(t, projection, "observation.input")
 			require.Equal(t, 2, strings.Count(query, "JSON_TABLE("))
 			require.Contains(t, query, "JSON_TABLE(COALESCE(NULLIF(trace_span.attributes, ''), '{}')")
@@ -74,6 +81,8 @@ func TestTraceOutlineReadsBoundedMetadataAndKeepsTheParentAndScope(t *testing.T)
 	})
 	require.NoError(t, err)
 	require.Equal(t, "outline", result.View)
+	require.True(t, result.FullPreviewAvailable)
+	require.NotContains(t, result.Spans[0], "preview_source_bytes")
 	require.Equal(t, "trace-a", result.TraceID)
 	require.Len(t, result.Spans, 1)
 	require.Equal(t, "parent-a", result.Spans[0]["parent_span_id"])
@@ -85,6 +94,129 @@ func TestTraceOutlineReadsBoundedMetadataAndKeepsTheParentAndScope(t *testing.T)
 	require.Equal(t, `{"total":0.1}`, attrs["langfuse.observation.cost_details"])
 	require.Equal(t, "subscription", attrs["aivision.billing.mode"])
 	require.NotContains(t, attrs, "gen_ai.request.model")
+}
+
+func TestTraceOutlineRequiresBothPreviewLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		sizes     []int64
+		available bool
+	}{
+		{"exact aggregate byte limit", []int64{maxTracePreviewSourceBytes - 1, 1}, true},
+		{"aggregate one byte over", []int64{maxTracePreviewSourceBytes, 1}, false},
+		{"too many rows", make([]int64, maxTracePreviewSpans+1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			values := make([][]any, len(tc.sizes))
+			for i, size := range tc.sizes {
+				values[i] = []any{size}
+			}
+			rows := telemetrystore.AdaptClickHouseRows(telemetrystore.WrapRows(cmock.NewRows(
+				[]cmock.ColumnType{{Name: "preview_source_bytes", Type: "Int64"}}, values,
+			)), nil)
+			store := oceanBaseStore{cfg: config{TablePrefix: "test", MaxLimit: 10000}, telemetryStore: nativeJSONTestStore{rows: rows}}
+			result, err := store.getTraceDetail(context.Background(), "org", "trace", nativeListParams{From: 1, To: 2, SpaceID: "space", TraceOutline: true})
+			require.NoError(t, err)
+			require.Equal(t, tc.available, result.FullPreviewAvailable)
+			for _, span := range result.Spans {
+				require.NotContains(t, span, "preview_source_bytes")
+			}
+		})
+	}
+}
+
+func TestTracePreviewOverBudgetReturnsOnlyScopedGate(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		count int64
+		want  error
+	}{
+		{"one giant span", 1, errTraceWindowPayloadBudget},
+		{"over span limit", maxTracePreviewSpans + 1, errTraceWindowPayloadBudget},
+		{"empty", 0, errNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reads := 0
+			store := oceanBaseStore{cfg: config{TablePrefix: "test", MaxLimit: 10000},
+				telemetryStore: nativeJSONTestStore{selectRows: func(query string, args []any) telemetrystore.Rows {
+					reads++
+					scope := []any{"org", int64(1000000), int64(2000000), "user", "space", "product", "trace", "agent"}
+					if reads == 1 {
+						require.Contains(t, query, "COUNT(*) AS preview_count")
+						require.Contains(t, query, "SUM("+nativeSpanSourceBytesSQL()+") AS preview_bytes")
+						require.Contains(t, query, "preview_count <= 128 AND preview_bytes <= 262144")
+						require.Equal(t, append(scope, scope...), args)
+						return telemetrystore.AdaptClickHouseRows(telemetrystore.WrapRows(cmock.NewRows(
+							[]cmock.ColumnType{{Name: "preview_count", Type: "Int64"}}, nil,
+						)), nil)
+					}
+					require.Equal(t, 2, reads)
+					require.Contains(t, query, "COUNT(*) AS span_count")
+					require.NotContains(t, query, "payload")
+					require.Equal(t, scope, args)
+					return telemetrystore.AdaptClickHouseRows(telemetrystore.WrapRows(cmock.NewRows(
+						[]cmock.ColumnType{{Name: "span_count", Type: "Int64"}}, [][]any{{tc.count}},
+					)), nil)
+				}},
+			}
+			_, err := store.getTraceDetail(context.Background(), "org", "trace", nativeListParams{
+				From: 1, To: 2, User: "user", SpaceID: "space", AgentProduct: "product", TracePreview: true,
+				Filters: []nativeFilter{{Field: "resource.attributes.aivision.agent.id", Op: "=", Value: "agent"}},
+			})
+			require.ErrorIs(t, err, tc.want)
+			require.Equal(t, 2, reads)
+		})
+	}
+}
+
+// This read-only test exercises JSON_OBJECT/JSON_TABLE on actual SeekDB or
+// OceanBase, including both Langfuse wire encodings and the exact size limit.
+func TestOceanBaseOutlineSignalsClippedPricingEvidence(t *testing.T) {
+	dsn := os.Getenv("SIGNOZ_TEST_OCEANBASE_DSN")
+	if dsn == "" {
+		t.Skip("set SIGNOZ_TEST_OCEANBASE_DSN for a real OceanBase integration test")
+	}
+	db, err := sql.Open("mysql", dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+	query := "SELECT " + nativeOutlineAttributeProjection +
+		" FROM (SELECT ? AS attributes) AS trace_span" + nativeOutlineAttributeJoin
+	large := map[string]any{"total": 120, "padding": strings.Repeat("x", 4096)}
+	encoded, err := json.Marshal(large)
+	require.NoError(t, err)
+	for _, example := range []struct {
+		name    string
+		attrs   map[string]any
+		clipped bool
+	}{
+		{"absent", map[string]any{}, false},
+		{"at_limit", map[string]any{"langfuse.observation.usage_details": strings.Repeat(" ", 4083) + `{"total":120}`}, false},
+		{"object", map[string]any{"langfuse.observation.usage_details": large}, true},
+		{"string", map[string]any{"langfuse.observation.usage_details": string(encoded)}, true},
+		{"model", map[string]any{"agentic.decision.model": strings.Repeat("m", 513)}, true},
+		{"unrelated", map[string]any{"langfuse.observation.input": strings.Repeat("x", 20000)}, false},
+	} {
+		t.Run(example.name, func(t *testing.T) {
+			attrs, err := json.Marshal(example.attrs)
+			require.NoError(t, err)
+			var body string
+			var marker sql.NullString
+			require.NoError(t, db.QueryRow(query, string(attrs)).Scan(&body, &marker))
+			require.Equal(t, example.clipped, marker.Valid)
+			var projected map[string]any
+			require.NoError(t, json.Unmarshal([]byte(body), &projected))
+			if example.clipped {
+				require.Equal(t, "clipped", marker.String)
+				for key := range example.attrs {
+					require.Nil(t, projected[key])
+				}
+			}
+			if example.name == "at_limit" {
+				require.Equal(t, example.attrs["langfuse.observation.usage_details"], projected["langfuse.observation.usage_details"])
+			}
+		})
+	}
 }
 
 func TestTraceCountReturnsOnlyScopedCardinality(t *testing.T) {

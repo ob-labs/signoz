@@ -45,6 +45,7 @@ type nativeListParams struct {
 	TokenNullsLast    bool
 	SpansOnly         bool
 	TraceOutline      bool
+	TracePreview      bool
 }
 
 const nativeSpanProjection = `trace_id,
@@ -72,6 +73,12 @@ const nativeSpanProjection = `trace_id,
 
 const maxTraceOutlineSpans = 4096
 const maxTraceOutlineBytes = 16 * 1024 * 1024
+const maxTracePreviewSpans = 128
+const maxTracePreviewSourceBytes = 256 * 1024
+
+// A storage commit changes this token even when an upsert keeps the span ID,
+// timestamps and body length. Keep the SCN lossless across JSON/JavaScript.
+const nativeSpanRevision = "CAST(trace_span.ORA_ROWSCN AS CHAR) AS source_row_revision"
 
 // The outline keeps bounded metadata for tree classification and canonical
 // usage. Input, output, media, events and raw payload stay in storage.
@@ -81,30 +88,34 @@ var nativeTraceOutlineProjection = `trace_id, span_id, parent_span_id,
 	start_time_unix_nano, end_time_unix_nano, duration_nano,
 	service_name, scope_name, scope_version,
 	user_id, space_id, agent_product, session_id, ` +
-	nativeOutlineResourceProjection + ", " + nativeOutlineAttributeProjection
+	nativeOutlineResourceProjection + ", " + nativeOutlineAttributeProjection +
+	", " + nativeSpanSourceBytesSQL() + " AS preview_source_bytes, " + nativeSpanRevision
 
 var nativeOutlineResourceProjection, nativeOutlineResourceJoin = traceOutlineFields(
 	"resource_attributes", "outline_resource", []string{
 		"aivision.space.id", "aivision.agent.id", "aivision.agent.product",
 		"ant.agent.env", "deployment.environment.name", "deployment.environment",
 		"service.name", "telemetry.sdk.name",
-	}, nil)
+	}, nil, nil)
 
 var nativeOutlineAttributeProjection, nativeOutlineAttributeJoin = traceOutlineFields(
 	"attributes", "outline_attributes", []string{
-		"langfuse.observation.type", "langfuse.trace.id", "langfuse.session.id",
+		"langfuse.trace.id", "langfuse.session.id",
 		"langfuse.internal.is_app_root", "langfuse.internal.as_root",
 		"langfuse.observation.level", "langfuse.observation.status_message",
 		"langfuse.observation.completion_start_time",
 		"gen_ai.conversation.id", "session.id",
+		"gen_ai.tool.name",
+		"gen_ai.tool.call.name", "agentic.tool.type", "agentic.tool.raw_name",
+		"aivision.otlp.scope.name", "aivision.otlp.scope.version",
+		"powercontext.operation", "powercontext.context.status",
+	}, []string{
+		"langfuse.observation.type",
 		"gen_ai.span.kind", "openinference.span.kind", "gen_ai.operation.name",
 		"gen_ai.request.model", "gen_ai.response.model",
 		"langfuse.observation.model.name", "llm.model_name",
 		"gen_ai.provider.name", "gen_ai.system",
 		"agentic.decision.type", "agentic.decision.model",
-		"gen_ai.tool.name",
-		"gen_ai.tool.call.name", "agentic.tool.type", "agentic.tool.raw_name",
-		"aivision.otlp.scope.name", "aivision.otlp.scope.version",
 		"aivision.billing.mode",
 		"gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens", "gen_ai.usage.total_tokens",
 		"gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.cache_creation.input_tokens",
@@ -118,35 +129,47 @@ var nativeOutlineAttributeProjection, nativeOutlineAttributeJoin = traceOutlineF
 		"agentic.usage.input_tokens.missing", "agentic.usage.output_tokens.missing",
 		"agentic.usage.total_tokens.missing", "agentic.usage.cacheReadInput_tokens.missing",
 		"agentic.usage.cacheWriteInput_tokens.missing", "agentic.usage.reasoning_tokens.missing",
-		"powercontext.operation", "powercontext.context.status",
 	}, []string{
 		"langfuse.observation.usage_details", "langfuse.observation.cost_details",
 		"aivision.normalization.sources",
 	})
 
-func traceOutlineFields(column, alias string, scalars, objects []string) (string, string) {
-	args := make([]string, 0, 2*(len(scalars)+len(objects)))
-	columns := make([]string, 0, len(scalars)+len(objects))
+func traceOutlineFields(column, alias string, scalars, pricingScalars, pricingObjects []string) (string, string) {
+	count := len(scalars) + len(pricingScalars) + len(pricingObjects)
+	args := make([]string, 0, 2*count)
+	columns := make([]string, 0, count)
+	var clipped []string
 	// Expand an allowlist in one pass over each document. Independent
 	// JSON_EXTRACT calls can repeatedly parse megabytes of stored span I/O.
-	add := func(key, kinds string, maxBytes int) {
+	add := func(key, kinds string, maxBytes int, pricing bool) {
 		field := fmt.Sprintf("field_%d", len(columns))
 		columns = append(columns, fmt.Sprintf("%s JSON PATH '$.\"%s\"' NULL ON EMPTY NULL ON ERROR", field, key))
 		value := alias + "." + field
 		unquoted := "JSON_UNQUOTE(" + value + ")"
 		bounded := fmt.Sprintf("CASE WHEN JSON_TYPE(%s) IN (%s) AND OCTET_LENGTH(%s) <= %d THEN %s END", value, kinds, unquoted, maxBytes, unquoted)
 		args = append(args, "'"+key+"'", bounded)
+		if pricing {
+			clipped = append(clipped, fmt.Sprintf("OCTET_LENGTH(%s) > %d", unquoted, maxBytes))
+		}
 	}
+	const scalarTypes = "'STRING','INTEGER','UNSIGNED INTEGER','DOUBLE','DECIMAL','BOOLEAN'"
 	for _, key := range scalars {
-		add(key, "'STRING','INTEGER','UNSIGNED INTEGER','DOUBLE','DECIMAL','BOOLEAN'", 512)
+		add(key, scalarTypes, 512, false)
+	}
+	for _, key := range pricingScalars {
+		add(key, scalarTypes, 512, true)
 	}
 	// OpenTelemetry providers may store these objects directly or as JSON
 	// strings. Canonical usage accepts both forms. Limit the encoded evidence
 	// in SQL so oversized objects never leave the database.
-	for _, key := range objects {
-		add(key, "'OBJECT','STRING'", 4096)
+	for _, key := range pricingObjects {
+		add(key, "'OBJECT','STRING'", 4096, true)
 	}
 	projection := "JSON_OBJECT(" + strings.Join(args, ", ") + ") AS " + column
+	if len(clipped) > 0 {
+		// Missing and over-budget evidence have different ownership semantics.
+		projection += ", CASE WHEN " + strings.Join(clipped, " OR ") + " THEN 'clipped' END AS outline_pricing_evidence"
+	}
 	join := ", JSON_TABLE(COALESCE(NULLIF(trace_span." + column +
 		", ''), '{}'), '$' COLUMNS (" + strings.Join(columns, ", ") + ")) AS " + alias
 	return projection, join
@@ -244,6 +267,18 @@ func (store *oceanBaseStore) getTraceDetail(ctx context.Context, orgID, traceID 
 		projection = nativeTraceOutlineProjection
 		source += " AS trace_span" + nativeOutlineResourceJoin + nativeOutlineAttributeJoin
 		limit = fmt.Sprintf(" LIMIT %d", maxTraceOutlineSpans+1)
+	} else if params.TracePreview {
+		// Check the whole scoped trace and fetch its bodies in one database
+		// snapshot. An over-budget trace never returns a body from storage.
+		gate := "SELECT COUNT(*) AS preview_count, SUM(" + nativeSpanSourceBytesSQL() +
+			") AS preview_bytes FROM " + source + " WHERE " + where
+		// Resolve the row SCN against the physical table inside the join.
+		versioned := "(SELECT trace_span.*, " + nativeSpanRevision + " FROM " + source + " AS trace_span) versioned_spans"
+		source = "(" + gate + ") preview_gate JOIN " + versioned +
+			fmt.Sprintf(" ON preview_count <= %d AND preview_bytes <= %d AND (", maxTracePreviewSpans, maxTracePreviewSourceBytes) + where + ")"
+		args = append(args, args...)
+		where = "1=1"
+		projection += ", preview_count, source_row_revision"
 	}
 	query := `SELECT ` + projection + `
 	FROM ` + source + ` WHERE ` + where + ` ORDER BY timestamp ASC` + limit
@@ -252,18 +287,50 @@ func (store *oceanBaseStore) getTraceDetail(ctx context.Context, orgID, traceID 
 		return nativeTraceDetailResponse{}, err
 	}
 	if len(rows) == 0 {
+		if params.TracePreview {
+			// The guard filters both missing and over-budget traces. Distinguish
+			// them with a scoped scalar; do not retry the body query.
+			count, err := store.getTraceSpanCount(ctx, orgID, traceID, params)
+			if err != nil {
+				return nativeTraceDetailResponse{}, err
+			}
+			if count.SpanCount > 0 {
+				return nativeTraceDetailResponse{}, errTraceWindowPayloadBudget
+			}
+		}
 		return nativeTraceDetailResponse{}, errNotFound
+	}
+	if params.TracePreview {
+		count, err := firstInt(rows, "preview_count")
+		if err != nil {
+			return nativeTraceDetailResponse{}, err
+		}
+		if count != int64(len(rows)) {
+			return nativeTraceDetailResponse{}, errTraceWindowPayloadBudget
+		}
 	}
 	if params.TraceOutline && len(rows) > maxTraceOutlineSpans {
 		return nativeTraceDetailResponse{}, errTraceWindowPayloadBudget
 	}
 	var sessionID any
 	var outlineBytes int
+	previewAvailable := params.TraceOutline && len(rows) <= maxTracePreviewSpans
+	var previewBytes int64
 	for _, row := range rows {
 		if sessionID == nil && row["session_id"] != nil && fmt.Sprint(row["session_id"]) != "" {
 			sessionID = row["session_id"]
 		}
 		if params.TraceOutline {
+			size, err := asInt64(row["preview_source_bytes"])
+			if err != nil || size < 0 || size > maxTracePreviewSourceBytes-previewBytes {
+				previewAvailable = false
+			} else {
+				previewBytes += size
+			}
+			delete(row, "preview_source_bytes")
+			if row["outline_pricing_evidence"] == nil {
+				delete(row, "outline_pricing_evidence")
+			}
 			for _, column := range []string{"attributes", "resource_attributes"} {
 				attributes, _ := row[column].(map[string]any)
 				for key, value := range attributes {
@@ -272,6 +339,8 @@ func (store *oceanBaseStore) getTraceDetail(ctx context.Context, orgID, traceID 
 					}
 				}
 			}
+		} else if params.TracePreview {
+			delete(row, "preview_count")
 		}
 		if resource, ok := row["resource_attributes"]; ok {
 			row["resource"] = resource
@@ -291,6 +360,9 @@ func (store *oceanBaseStore) getTraceDetail(ctx context.Context, orgID, traceID 
 	result := nativeTraceDetailResponse{TraceID: traceID, SessionID: sessionID, Spans: rows}
 	if params.TraceOutline {
 		result.View = "outline"
+		result.FullPreviewAvailable = previewAvailable
+	} else if params.TracePreview {
+		result.View = "preview"
 	}
 	return result, nil
 }
@@ -1368,7 +1440,8 @@ func (store *oceanBaseStore) getSpanBatch(ctx context.Context, orgID string, par
 	if err != nil {
 		return nativeSpanBatchResponse{}, err
 	}
-	rows, err := store.queryRows(ctx, "SELECT "+nativeSpanProjection+" FROM "+store.tracesTable()+" WHERE "+where+" ORDER BY timestamp ASC", args...)
+	projection := nativeSpanProjection + ", " + nativeSpanRevision
+	rows, err := store.queryRows(ctx, "SELECT "+projection+" FROM "+store.tracesTable()+" AS trace_span WHERE "+where+" ORDER BY timestamp ASC", args...)
 	if err != nil {
 		return nativeSpanBatchResponse{}, err
 	}

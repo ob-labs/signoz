@@ -77,6 +77,95 @@ func TestOceanBaseNativeTracePage(t *testing.T) {
 		return result
 	}
 
+	t.Run("bounded_small_preview_and_append", func(t *testing.T) {
+		const space = "preview"
+		root, child := fixture.pair(space, 1)
+		root.attributes["langfuse.observation.input"] = "small preview body"
+		other := child
+		other.scope = "other-space"
+		other.spanID = "fffffffffffffff1"
+		other.attributes = map[string]any{"langfuse.observation.input": strings.Repeat("x", maxTracePreviewSourceBytes)}
+		fixture.insert(t, []tracePageIntegrationSpan{root, child, other})
+
+		read := func(view string, media bool, expectedStatus int) nativeTraceDetailResponse {
+			t.Helper()
+			params := url.Values{
+				"from": {strconv.FormatInt(fixture.start.UnixMilli(), 10)}, "to": {strconv.FormatInt(fixture.start.Add(time.Minute).UnixMilli(), 10)},
+				"view": {view}, "space_id": {space}, "agent_product": {"Codex"}, "user": {"subject"},
+				"filters": {`[{"field":"resource.attributes.aivision.agent.id","op":"=","value":"agent"}]`},
+			}
+			if media {
+				params.Set("media_view", "1")
+			}
+			request := httptest.NewRequest(http.MethodGet, "/api/v1/ai-vision/traces/"+root.traceID+"?"+params.Encode(), nil)
+			request = request.WithContext(authtypes.NewContextWithClaims(ctx, authtypes.Claims{OrgID: fixture.org}))
+			response := httptest.NewRecorder()
+			h.TraceDetail(response, request)
+			require.Equal(t, expectedStatus, response.Code, response.Body.String())
+			if expectedStatus != http.StatusOK {
+				require.Less(t, response.Body.Len(), 1024)
+				return nativeTraceDetailResponse{}
+			}
+			var body struct{ Data nativeTraceDetailResponse }
+			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
+			return body.Data
+		}
+
+		outline := read("outline", true, http.StatusOK)
+		require.True(t, outline.FullPreviewAvailable)
+		require.Len(t, outline.Spans, 2)
+		require.NotContains(t, outline.Spans[0], "payload")
+		ordinary := read("", false, http.StatusOK)
+		preview := read("preview", true, http.StatusOK)
+		require.Equal(t, "preview", preview.View)
+		for i, span := range preview.Spans {
+			revision := span["source_row_revision"]
+			require.IsType(t, "", revision)
+			require.NotEmpty(t, revision)
+			require.Equal(t, outline.Spans[i]["source_row_revision"], revision)
+			delete(span, "source_row_revision")
+		}
+		require.Equal(t, ordinary.Spans, preview.Spans)
+		require.Equal(t, "small preview body", preview.Spans[0]["attributes"].(map[string]any)["langfuse.observation.input"])
+		require.NotContains(t, preview.Spans[0], "preview_count")
+
+		// An upsert changes only usage. The outline and the selected-body
+		// reader must observe the same new revision without changing span IDs.
+		_, err := db.Exec("UPDATE "+table+" SET attributes=JSON_SET(attributes, '$.\"gen_ai.usage.total_tokens\"', 42) WHERE org_id=? AND space_id=? AND trace_id=? AND span_id=?",
+			fixture.org, space, root.traceID, root.spanID)
+		require.NoError(t, err)
+		batch, err := NewModule(settings, backend, nil, cfg).store.getSpanBatch(ctx, fixture.org, nativeListParams{
+			TraceID: root.traceID, SpanIDs: []string{root.spanID}, SpaceID: space,
+			From: fixture.start.UnixMilli(), To: fixture.start.Add(time.Minute).UnixMilli(),
+		})
+		require.NoError(t, err)
+		require.Len(t, batch.Spans, 1)
+		next := read("outline", true, http.StatusOK)
+		require.NotEqual(t, outline.Spans[0]["source_row_revision"], next.Spans[0]["source_row_revision"])
+		require.Equal(t, next.Spans[0]["source_row_revision"], batch.Spans[0]["source_row_revision"])
+		require.Equal(t, next.Spans[1]["source_row_revision"], outline.Spans[1]["source_row_revision"])
+
+		// Small on-row media references may point to large separately stored
+		// originals. Raw preview must refuse before restoring those originals.
+		media := child
+		media.spanID = "fffffffffffffff2"
+		media.attributes = map[string]any{ingest.MediaOriginalsAttribute: map[string]any{"key": strings.Repeat("a", 64)}}
+		fixture.insert(t, []tracePageIntegrationSpan{media})
+		read("preview", false, http.StatusRequestEntityTooLarge)
+		read("preview", true, http.StatusOK)
+
+		// The trace grew after its eligible outline. The guarded query now
+		// emits a budget error without returning the oversized body to Go.
+		giant := other
+		giant.scope = space
+		giant.spanID = "fffffffffffffff3"
+		fixture.insert(t, []tracePageIntegrationSpan{giant})
+		read("preview", true, http.StatusRequestEntityTooLarge)
+		outline = read("outline", true, http.StatusOK)
+		require.False(t, outline.FullPreviewAvailable)
+		require.Len(t, outline.Spans, 4)
+	})
+
 	for _, count := range []int{211, 1000} {
 		t.Run(fmt.Sprintf("stable_pages_%d", count), func(t *testing.T) {
 			scope := fmt.Sprintf("scale-%d", count)
