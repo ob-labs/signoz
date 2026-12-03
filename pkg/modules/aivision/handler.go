@@ -273,6 +273,15 @@ func (h *handler) TraceDetail(response http.ResponseWriter, request *http.Reques
 	defer releaseTraceQuery()
 	ctx, cancel := context.WithTimeout(request.Context(), h.cfg.QueryTimeout)
 	defer cancel()
+	if request.URL.Query().Get("view") == "count" {
+		result, err := h.backend.getTraceSpanCount(ctx, orgID, traceID, params)
+		if err != nil {
+			h.writeBackendError(response, err)
+			return
+		}
+		writeJSON(response, http.StatusOK, result)
+		return
+	}
 	result, err := h.backend.getTraceDetail(ctx, orgID, traceID, params)
 	if err != nil {
 		h.writeBackendError(response, err)

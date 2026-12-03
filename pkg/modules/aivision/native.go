@@ -71,37 +71,83 @@ const nativeSpanProjection = `trace_id,
 const maxTraceOutlineSpans = 4096
 const maxTraceOutlineBytes = 16 * 1024 * 1024
 
-// The outline selects only bounded scalar attributes from the stored JSON
-// columns. Input, output, media, events and raw payload stay in storage.
+// The outline keeps bounded metadata for tree classification and canonical
+// usage. Input, output, media, events and raw payload stay in storage.
 var nativeTraceOutlineProjection = `trace_id, span_id, parent_span_id,
 	span_name AS name, span_kind AS kind, status_code,
 	LEFT(status_message, 512) AS status_message,
 	start_time_unix_nano, end_time_unix_nano, duration_nano,
 	service_name, scope_name, scope_version,
 	user_id, space_id, agent_product, session_id, ` +
-	traceOutlineFields("resource_attributes", []string{
-		"aivision.space.id", "aivision.agent.id", "ant.agent.env",
+	nativeOutlineResourceProjection + ", " + nativeOutlineAttributeProjection
+
+var nativeOutlineResourceProjection, nativeOutlineResourceJoin = traceOutlineFields(
+	"resource_attributes", "outline_resource", []string{
+		"aivision.space.id", "aivision.agent.id", "aivision.agent.product",
+		"ant.agent.env", "deployment.environment.name", "deployment.environment",
 		"service.name", "telemetry.sdk.name",
-	}) + ", " +
-	traceOutlineFields("attributes", []string{
+	}, nil)
+
+var nativeOutlineAttributeProjection, nativeOutlineAttributeJoin = traceOutlineFields(
+	"attributes", "outline_attributes", []string{
 		"langfuse.observation.type", "langfuse.trace.id", "langfuse.session.id",
 		"langfuse.internal.is_app_root", "langfuse.internal.as_root",
-		"gen_ai.span.kind", "gen_ai.operation.name", "gen_ai.request.model",
-		"gen_ai.response.model", "langfuse.observation.model.name", "gen_ai.tool.name",
+		"langfuse.observation.level", "langfuse.observation.status_message",
+		"langfuse.observation.completion_start_time",
+		"gen_ai.conversation.id", "session.id",
+		"gen_ai.span.kind", "openinference.span.kind", "gen_ai.operation.name",
+		"gen_ai.request.model", "gen_ai.response.model",
+		"langfuse.observation.model.name", "llm.model_name",
+		"gen_ai.provider.name", "gen_ai.system",
+		"agentic.decision.type", "agentic.decision.model",
+		"gen_ai.tool.name",
 		"gen_ai.tool.call.name", "agentic.tool.type", "agentic.tool.raw_name",
+		"aivision.otlp.scope.name", "aivision.otlp.scope.version",
+		"aivision.billing.mode",
 		"gen_ai.usage.input_tokens", "gen_ai.usage.output_tokens", "gen_ai.usage.total_tokens",
 		"gen_ai.usage.cache_read.input_tokens", "gen_ai.usage.cache_creation.input_tokens",
+		"gen_ai.usage.input_cached_tokens", "gen_ai.usage.cache_read_input_tokens",
+		"gen_ai.usage.cache_write.input_tokens", "gen_ai.usage.cache_creation_input_tokens",
+		"gen_ai.usage.reasoning.output_tokens", "gen_ai.usage.output_reasoning_tokens",
+		"gen_ai.usage.input_cost", "gen_ai.usage.output_cost", "gen_ai.usage.total_cost",
+		"llm.token_count.prompt", "llm.token_count.completion", "llm.token_count.total",
+		"llm.token_count.prompt_details.cache_read", "llm.token_count.prompt_details.cache_write",
+		"llm.token_count.completion_details.reasoning",
+		"agentic.usage.input_tokens.missing", "agentic.usage.output_tokens.missing",
+		"agentic.usage.total_tokens.missing", "agentic.usage.cacheReadInput_tokens.missing",
+		"agentic.usage.cacheWriteInput_tokens.missing", "agentic.usage.reasoning_tokens.missing",
 		"powercontext.operation", "powercontext.context.status",
+	}, []string{
+		"langfuse.observation.usage_details", "langfuse.observation.cost_details",
+		"aivision.normalization.sources",
 	})
 
-func traceOutlineFields(column string, keys []string) string {
-	args := make([]string, 0, 2*len(keys))
-	for _, key := range keys {
-		value := fmt.Sprintf("JSON_EXTRACT(%s, '$.\"%s\"')", column, key)
-		scalar := fmt.Sprintf("CASE WHEN JSON_TYPE(%s) IN ('STRING','INTEGER','DOUBLE','BOOLEAN') AND OCTET_LENGTH(JSON_UNQUOTE(%s)) <= 512 THEN JSON_UNQUOTE(%s) END", value, value, value)
-		args = append(args, "'"+key+"'", scalar)
+func traceOutlineFields(column, alias string, scalars, objects []string) (string, string) {
+	args := make([]string, 0, 2*(len(scalars)+len(objects)))
+	columns := make([]string, 0, len(scalars)+len(objects))
+	// Expand an allowlist in one pass over each document. Independent
+	// JSON_EXTRACT calls can repeatedly parse megabytes of stored span I/O.
+	add := func(key, kinds string, maxBytes int) {
+		field := fmt.Sprintf("field_%d", len(columns))
+		columns = append(columns, fmt.Sprintf("%s JSON PATH '$.\"%s\"' NULL ON EMPTY NULL ON ERROR", field, key))
+		value := alias + "." + field
+		unquoted := "JSON_UNQUOTE(" + value + ")"
+		bounded := fmt.Sprintf("CASE WHEN JSON_TYPE(%s) IN (%s) AND OCTET_LENGTH(%s) <= %d THEN %s END", value, kinds, unquoted, maxBytes, unquoted)
+		args = append(args, "'"+key+"'", bounded)
 	}
-	return "JSON_OBJECT(" + strings.Join(args, ", ") + ") AS " + column
+	for _, key := range scalars {
+		add(key, "'STRING','INTEGER','UNSIGNED INTEGER','DOUBLE','DECIMAL','BOOLEAN'", 512)
+	}
+	// OpenTelemetry providers may store these objects directly or as JSON
+	// strings. Canonical usage accepts both forms. Limit the encoded evidence
+	// in SQL so oversized objects never leave the database.
+	for _, key := range objects {
+		add(key, "'OBJECT','STRING'", 4096)
+	}
+	projection := "JSON_OBJECT(" + strings.Join(args, ", ") + ") AS " + column
+	join := ", JSON_TABLE(COALESCE(NULLIF(trace_span." + column +
+		", ''), '{}'), '$' COLUMNS (" + strings.Join(columns, ", ") + ")) AS " + alias
+	return projection, join
 }
 
 func (store *oceanBaseStore) listTraces(ctx context.Context, orgID string, params nativeListParams) (nativeTraceListResponse, error) {
@@ -160,6 +206,26 @@ func (store *oceanBaseStore) listTraces(ctx context.Context, orgID string, param
 	return nativeTraceListResponse{Data: rows, Meta: buildPageMeta(params.Page, params.Limit, int(total))}, nil
 }
 
+func (store *oceanBaseStore) getTraceSpanCount(ctx context.Context, orgID, traceID string, params nativeListParams) (nativeTraceCountResponse, error) {
+	if strings.TrimSpace(traceID) == "" || len(traceID) > 255 {
+		return nativeTraceCountResponse{}, fmt.Errorf("invalid traceID")
+	}
+	params.TraceID = traceID
+	where, args, err := nativeTraceWhere(orgID, params)
+	if err != nil {
+		return nativeTraceCountResponse{}, err
+	}
+	rows, err := store.queryRows(ctx, "SELECT COUNT(*) AS span_count FROM "+store.tracesTable()+" WHERE "+where, args...)
+	if err != nil {
+		return nativeTraceCountResponse{}, err
+	}
+	count, err := firstInt(rows, "span_count")
+	if err != nil {
+		return nativeTraceCountResponse{}, err
+	}
+	return nativeTraceCountResponse{View: "count", TraceID: traceID, SpanCount: count}, nil
+}
+
 func (store *oceanBaseStore) getTraceDetail(ctx context.Context, orgID, traceID string, params nativeListParams) (nativeTraceDetailResponse, error) {
 	if strings.TrimSpace(traceID) == "" || len(traceID) > 255 {
 		return nativeTraceDetailResponse{}, fmt.Errorf("invalid traceID")
@@ -170,13 +236,15 @@ func (store *oceanBaseStore) getTraceDetail(ctx context.Context, orgID, traceID 
 		return nativeTraceDetailResponse{}, err
 	}
 	projection := nativeSpanProjection
+	source := store.tracesTable()
 	limit := ""
 	if params.TraceOutline {
 		projection = nativeTraceOutlineProjection
+		source += " AS trace_span" + nativeOutlineResourceJoin + nativeOutlineAttributeJoin
 		limit = fmt.Sprintf(" LIMIT %d", maxTraceOutlineSpans+1)
 	}
 	query := `SELECT ` + projection + `
-	FROM ` + store.tracesTable() + ` WHERE ` + where + ` ORDER BY timestamp ASC` + limit
+	FROM ` + source + ` WHERE ` + where + ` ORDER BY timestamp ASC` + limit
 	rows, err := store.queryRows(ctx, query, args...)
 	if err != nil {
 		return nativeTraceDetailResponse{}, err
@@ -192,6 +260,16 @@ func (store *oceanBaseStore) getTraceDetail(ctx context.Context, orgID, traceID 
 	for _, row := range rows {
 		if sessionID == nil && row["session_id"] != nil && fmt.Sprint(row["session_id"]) != "" {
 			sessionID = row["session_id"]
+		}
+		if params.TraceOutline {
+			for _, column := range []string{"attributes", "resource_attributes"} {
+				attributes, _ := row[column].(map[string]any)
+				for key, value := range attributes {
+					if value == nil {
+						delete(attributes, key)
+					}
+				}
+			}
 		}
 		if resource, ok := row["resource_attributes"]; ok {
 			row["resource"] = resource

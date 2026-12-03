@@ -33,6 +33,12 @@ type nativeTraceDetailResponse struct {
 	View      string           `json:"view,omitempty"`
 }
 
+type nativeTraceCountResponse struct {
+	View      string `json:"view"`
+	TraceID   string `json:"traceId"`
+	SpanCount int64  `json:"spanCount"`
+}
+
 type nativeSessionListResponse struct {
 	Data   []map[string]any `json:"data"`
 	Meta   pageMeta         `json:"meta"`

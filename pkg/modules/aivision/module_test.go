@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	cmock "github.com/SigNoz/clickhouse-go-mock"
 	"github.com/SigNoz/signoz/pkg/telemetrystore"
+	"github.com/SigNoz/signoz/pkg/types/authtypes"
 	"github.com/stretchr/testify/require"
 )
 
@@ -33,7 +36,8 @@ func TestTraceOutlineReadsBoundedMetadataAndKeepsTheParentAndScope(t *testing.T)
 		{Name: "attributes", Type: "String"},
 	}
 	rows := telemetrystore.AdaptClickHouseRows(telemetrystore.WrapRows(cmock.NewRows(columns, [][]any{
-		{"trace-a", "span-a", "parent-a", `{"aivision.space.id":"space-a","aivision.agent.id":"agent-a"}`, `{"langfuse.internal.is_app_root":"true"}`},
+		{"trace-a", "span-a", "parent-a", `{"aivision.space.id":"space-a","aivision.agent.id":"agent-a"}`,
+			`{"langfuse.internal.is_app_root":"true","langfuse.observation.level":"ERROR","langfuse.observation.status_message":"Tool failed","langfuse.observation.usage_details":"{\"input\":1}","langfuse.observation.cost_details":"{\"total\":0.1}","aivision.billing.mode":"subscription","gen_ai.request.model":null}`},
 	})), nil)
 	store := oceanBaseStore{
 		cfg: config{TablePrefix: "test", MaxLimit: 10000},
@@ -42,8 +46,22 @@ func TestTraceOutlineReadsBoundedMetadataAndKeepsTheParentAndScope(t *testing.T)
 			require.True(t, found)
 			require.Contains(t, projection, "parent_span_id")
 			require.Contains(t, projection, "langfuse.internal.is_app_root")
+			require.Contains(t, projection, "langfuse.observation.level")
+			require.Contains(t, projection, "langfuse.observation.status_message")
+			require.Contains(t, projection, "langfuse.observation.usage_details")
+			require.Contains(t, projection, "langfuse.observation.cost_details")
+			require.Contains(t, projection, "aivision.normalization.sources")
+			require.Contains(t, projection, "aivision.billing.mode")
+			require.Contains(t, projection, "agentic.usage.input_tokens.missing")
+			require.Contains(t, projection, "llm.token_count.prompt_details.cache_read")
+			require.Contains(t, projection, "gen_ai.usage.input_cached_tokens")
+			require.Contains(t, projection, "IN ('OBJECT','STRING')")
+			require.Contains(t, projection, "<= 4096")
+			require.NotContains(t, projection, "JSON_EXTRACT")
 			require.NotContains(t, projection, "payload")
 			require.NotContains(t, projection, "observation.input")
+			require.Equal(t, 2, strings.Count(query, "JSON_TABLE("))
+			require.Contains(t, query, "JSON_TABLE(COALESCE(NULLIF(trace_span.attributes, ''), '{}')")
 			require.Contains(t, query, "LIMIT 4097")
 			require.Contains(t, args, "space-a")
 			require.Contains(t, args, "agent-a")
@@ -60,6 +78,60 @@ func TestTraceOutlineReadsBoundedMetadataAndKeepsTheParentAndScope(t *testing.T)
 	require.Len(t, result.Spans, 1)
 	require.Equal(t, "parent-a", result.Spans[0]["parent_span_id"])
 	require.Equal(t, map[string]any{"aivision.space.id": "space-a", "aivision.agent.id": "agent-a"}, result.Spans[0]["resource"])
+	attrs := result.Spans[0]["attributes"].(map[string]any)
+	require.Equal(t, "ERROR", attrs["langfuse.observation.level"])
+	require.Equal(t, "Tool failed", attrs["langfuse.observation.status_message"])
+	require.Equal(t, `{"input":1}`, attrs["langfuse.observation.usage_details"])
+	require.Equal(t, `{"total":0.1}`, attrs["langfuse.observation.cost_details"])
+	require.Equal(t, "subscription", attrs["aivision.billing.mode"])
+	require.NotContains(t, attrs, "gen_ai.request.model")
+}
+
+func TestTraceCountReturnsOnlyScopedCardinality(t *testing.T) {
+	const org = "00000000-0000-4000-8000-000000000001"
+	for _, example := range []struct {
+		name  string
+		count int64
+	}{
+		{name: "matching spans", count: 152},
+		{name: "no scoped match", count: 0},
+	} {
+		t.Run(example.name, func(t *testing.T) {
+			rows := telemetrystore.AdaptClickHouseRows(telemetrystore.WrapRows(cmock.NewRows(
+				[]cmock.ColumnType{{Name: "span_count", Type: "Int64"}}, [][]any{{example.count}},
+			)), nil)
+			cfg := config{Enabled: true, TablePrefix: "test", MaxLimit: 10000, MaxQueryRange: 31 * 24 * time.Hour, QueryTimeout: time.Second}
+			reads := 0
+			store := &oceanBaseStore{
+				cfg: cfg,
+				telemetryStore: nativeJSONTestStore{rows: rows, checkQuery: func(query string, args []any) {
+					reads++
+					require.Contains(t, query, "SELECT COUNT(*) AS span_count FROM")
+					require.NotContains(t, query, "payload")
+					require.NotContains(t, query, "observation.input")
+					require.Equal(t, []any{org, int64(1790812800000000000), int64(1790816400000000000),
+						"subject-a", "space-a", "Codex", "trace-a", "agent-a"}, args)
+				}},
+			}
+			params := url.Values{
+				"view": {"count"}, "space_id": {"space-a"}, "user": {"subject-a"},
+				"from": {"1790812800000"}, "to": {"1790816400000"},
+				"agent_product": {"Codex"},
+				"filters":       {`[{"field":"resource.attributes.aivision.agent.id","op":"=","value":"agent-a"}]`},
+			}
+			request := httptest.NewRequest(http.MethodGet, "/api/v1/ai-vision/traces/trace-a?"+params.Encode(), nil)
+			request = request.WithContext(authtypes.NewContextWithClaims(request.Context(), authtypes.Claims{OrgID: org}))
+			response := httptest.NewRecorder()
+			(&handler{backend: store, cfg: cfg}).TraceDetail(response, request)
+			require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+			require.Equal(t, 1, reads)
+			var body struct {
+				Data map[string]any `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(response.Body.Bytes(), &body))
+			require.Equal(t, map[string]any{"view": "count", "traceId": "trace-a", "spanCount": float64(example.count)}, body.Data)
+		})
+	}
 }
 
 func queryNativeJSON(t *testing.T, columns []string, values []any) map[string]any {
