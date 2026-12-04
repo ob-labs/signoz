@@ -152,10 +152,17 @@ type outlineFields struct {
 // as project_observation, including whole-object replacement and explicit
 // nulls. When all legacy keys are already shadowed, read normalized attributes
 // directly without rebuilding the row's potentially large input and output.
-const outlineNormalized = "COALESCE(NULLIF(NULLIF(trace_span.attributes, ''), 'null'), '{}')"
+const outlineNormalized = "COALESCE(NULLIF(trace_span.attributes, ''), '{}')"
 const outlinePayload = "COALESCE(NULLIF(trace_span.payload, ''), '{}')"
+
+// The native decoder and Django together can unwrap a historical JSON string
+// payload. Ordinary OTLP payloads start with an object and need one parse.
+const outlinePayloadObject = "CASE WHEN LEFT(trace_span.payload, 1) = '{' THEN trace_span.payload " +
+	"WHEN JSON_TYPE(" + outlinePayload + ") = 'STRING' THEN CASE WHEN JSON_VALID(JSON_UNQUOTE(" + outlinePayload +
+	")) THEN JSON_UNQUOTE(" + outlinePayload + ") ELSE '{}' END ELSE " + outlinePayload + " END"
 const outlineEffectiveAttributes = "CASE WHEN JSON_CONTAINS(COALESCE(JSON_KEYS(" + outlineNormalized +
 	"), JSON_ARRAY()), COALESCE(JSON_KEYS(outline_payload.legacy_attrs), JSON_ARRAY())) = 1 THEN " + outlineNormalized +
+	" WHEN JSON_TYPE(" + outlineNormalized + ") = 'NULL' THEN outline_payload.legacy_attrs" +
 	" ELSE JSON_MERGE_PRESERVE(JSON_MERGE_PATCH(COALESCE(outline_payload.legacy_attrs, '{}'), " +
 	"(SELECT COALESCE(JSON_OBJECTAGG(attr_key, NULL), JSON_OBJECT()) FROM JSON_TABLE(JSON_KEYS(" + outlineNormalized +
 	"), '$[*]' COLUMNS(attr_key TEXT PATH '$')) AS normalized_keys)), " + outlineNormalized + ") END"
@@ -167,6 +174,14 @@ func traceOutlineFields(column, alias string, scalars, environment, pricingScala
 		field := fmt.Sprintf("field_%d", len(columns))
 		columns = append(columns, fmt.Sprintf(`%s JSON PATH '$."%s"' NULL ON EMPTY NULL ON ERROR`, field, key))
 		value := alias + "." + field
+		if column == "resource_attributes" && kinds == "'STRING'" {
+			// Full detail unwraps the resource's nested attributes first, then
+			// overlays the stored top-level fields, including explicit nulls.
+			columns = append(columns,
+				fmt.Sprintf(`has_%s INT EXISTS PATH '$."%s"'`, field, key),
+				fmt.Sprintf(`nested_%s JSON PATH '$.attributes."%s"' NULL ON EMPTY NULL ON ERROR`, field, key))
+			value = fmt.Sprintf("(CASE WHEN %s.has_%s = 1 THEN %s ELSE %s.nested_%s END)", alias, field, value, alias, field)
+		}
 		unquoted := "JSON_UNQUOTE(" + value + ")"
 		validType := fmt.Sprintf("JSON_TYPE(%s) IN (%s)", value, kinds)
 		oversize := fmt.Sprintf("OCTET_LENGTH(%s) > %d", unquoted, maxBytes)
@@ -215,7 +230,7 @@ func traceOutlineFields(column, alias string, scalars, environment, pricingScala
 			payloadColumns = append(payloadColumns, fmt.Sprintf(`%s INT EXISTS PATH '$."resource.attributes.%s"'`, field, key))
 			environmentClipped = append(environmentClipped, "outline_payload."+field+" = 1")
 		}
-		join = ", JSON_TABLE(" + outlinePayload + ", '$' COLUMNS (" + strings.Join(payloadColumns, ", ") + ")) AS outline_payload"
+		join = ", JSON_TABLE(" + outlinePayloadObject + ", '$' COLUMNS (" + strings.Join(payloadColumns, ", ") + ")) AS outline_payload"
 		projection += ", CASE WHEN " + strings.Join(pricingClipped, " OR ") +
 			" THEN 'clipped' ELSE 'complete' END AS outline_pricing_evidence"
 	}

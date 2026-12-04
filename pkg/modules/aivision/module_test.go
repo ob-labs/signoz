@@ -260,6 +260,7 @@ func TestOceanBaseOutlineSignalsClippedPricingEvidence(t *testing.T) {
 		{"unrelated", usageKey, map[string]any{"langfuse.observation.input": strings.Repeat("x", 20000)}, nil, nil, "complete"},
 		{"payload_usage", usageKey, nil, map[string]any{usageKey: map[string]any{"total": 120}}, nil, "complete"},
 		{"payload_kind", "langfuse.observation.type", nil, map[string]any{"langfuse.observation.type": "GENERATION"}, "GENERATION", "complete"},
+		{"formatted_null", "gen_ai.usage.total_tokens", nil, map[string]any{"gen_ai.usage.total_tokens": 120}, float64(120), "complete"},
 		{"payload_root", "langfuse.internal.as_root", nil, map[string]any{"langfuse.internal.as_root": true}, true, "complete"},
 		{"numeric_model", "agentic.decision.model", nil, map[string]any{"agentic.decision.model": 7}, float64(7), "complete"},
 		{"unsupported_kind", "langfuse.observation.type", map[string]any{"langfuse.observation.type": []string{"bad"}}, nil, nil, "clipped"},
@@ -279,6 +280,9 @@ func TestOceanBaseOutlineSignalsClippedPricingEvidence(t *testing.T) {
 		t.Run(example.name, func(t *testing.T) {
 			attrs, err := json.Marshal(example.attrs)
 			require.NoError(t, err)
+			if example.name == "formatted_null" {
+				attrs = []byte(" \nnull\t")
+			}
 			payload, err := json.Marshal(map[string]any{"attributes": example.legacy})
 			require.NoError(t, err)
 			var body, marker string
@@ -318,6 +322,9 @@ func TestOceanBaseOutlineEnvironmentEvidence(t *testing.T) {
 	}{
 		{"empty", "{}", "{}", "{}", nil, nil, "complete"},
 		{"resource", `{"ant.agent.env":"local"}`, "{}", "{}", "local", nil, "complete"},
+		{"nested_resource", `{"aivision.space.id":"space","attributes":{"ant.agent.env":"Production"}}`, "{}", "{}", "Production", nil, "complete"},
+		{"overridden_nested_resource", `{"attributes":{"ant.agent.env":"Production"},"ant.agent.env":"Staging"}`, "{}", "{}", "Staging", nil, "complete"},
+		{"null_overrides_nested_resource", `{"attributes":{"ant.agent.env":"Production"},"ant.agent.env":null}`, "{}", "{}", nil, nil, "complete"},
 		{"numeric", `{"ant.agent.env":123}`, `{"langfuse.environment":123}`, "{}", nil, nil, "complete"},
 		{"payload", "{}", "{}", `{"attributes":{"langfuse.environment":" Prod "}}`, nil, " Prod ", "complete"},
 		{"current", "{}", `{"langfuse.environment":"current"}`, `{"attributes":{"langfuse.environment":"old"}}`, nil, "current", "complete"},
@@ -337,6 +344,20 @@ func TestOceanBaseOutlineEnvironmentEvidence(t *testing.T) {
 			require.Equal(t, tc.wantAttr, attrValues["langfuse.environment"])
 		})
 	}
+	t.Run("encoded_routing_parent", func(t *testing.T) {
+		payload, err := json.Marshal(`{"attributes":{"gen_ai.usage.total_tokens":120,"langfuse.environment":"Production","langfuse.internal.as_root":true}}`)
+		require.NoError(t, err)
+		parent := `{"agentic.decision.type":"model_routing","agentic.decision.model":"router"}`
+		var resource, attrs, pricing, environment string
+		require.NoError(t, db.QueryRow(query, "{}", parent, string(payload)).Scan(&resource, &attrs, &pricing, &environment))
+		require.Equal(t, "complete", pricing)
+		require.Equal(t, "complete", environment)
+		var attributes map[string]any
+		require.NoError(t, json.Unmarshal([]byte(attrs), &attributes))
+		require.Equal(t, true, attributes["langfuse.internal.as_root"])
+		require.Equal(t, "Production", attributes["langfuse.environment"])
+		require.Equal(t, float64(120), attributes["gen_ai.usage.total_tokens"])
+	})
 }
 
 func TestTraceCountReturnsOnlyScopedCardinality(t *testing.T) {
