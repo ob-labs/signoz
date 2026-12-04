@@ -461,7 +461,7 @@ func (store *oceanBaseStore) readTraceOutline(ctx context.Context, traceID, quer
 		for _, column := range []string{"attributes", "resource_attributes"} {
 			attributes, _ := row[column].(map[string]any)
 			for key, value := range attributes {
-				if value == nil && !(column == "attributes" && slices.Contains(present, key)) {
+				if value == nil && (column != "attributes" || !slices.Contains(present, key)) {
 					delete(attributes, key)
 				}
 			}
