@@ -66,10 +66,10 @@ func TestTraceOutlineReadsBoundedMetadataAndKeepsTheParentAndScope(t *testing.T)
 			require.Contains(t, projection, "<= 4096")
 			require.NotContains(t, projection, "JSON_EXTRACT")
 			require.Contains(t, projection, nativeSpanSourceBytesSQL()+" AS preview_source_bytes")
-			require.NotContains(t, strings.Replace(projection, nativeSpanSourceBytesSQL(), "", 1), "payload")
+			require.NotContains(t, projection, " AS payload")
 			require.NotContains(t, projection, "observation.input")
-			require.Equal(t, 3, strings.Count(query, "JSON_TABLE("))
-			require.Contains(t, query, "JSON_TABLE(COALESCE(NULLIF(trace_span.attributes, ''), '{}')")
+			require.Equal(t, 4, strings.Count(query, "JSON_TABLE("))
+			require.Contains(t, query, "JSON_MERGE_PATCH")
 			require.Contains(t, query, "LIMIT 10001")
 			require.Contains(t, args, "space-a")
 			require.Contains(t, args, "agent-a")
@@ -265,7 +265,16 @@ func TestOceanBaseOutlineSignalsClippedPricingEvidence(t *testing.T) {
 		{"unsupported_kind", "langfuse.observation.type", map[string]any{"langfuse.observation.type": []string{"bad"}}, nil, nil, "clipped"},
 		{"payload_oversized", usageKey, nil, map[string]any{usageKey: large}, nil, "clipped"},
 		{"shadowed_payload", usageKey, map[string]any{usageKey: "current"}, map[string]any{usageKey: large}, "current", "complete"},
+		{"whole_object_replacement", usageKey, map[string]any{usageKey: map[string]any{"keep": nil}},
+			map[string]any{usageKey: map[string]any{"total": 120}, "legacy_only": true}, nil, "complete"},
 		{"explicit_null_masks_payload", usageKey, map[string]any{usageKey: nil}, map[string]any{usageKey: large}, nil, "complete"},
+		{"payload_prefixed_tokens", usageKey, nil, map[string]any{"attributes.gen_ai.usage.total_tokens": 120}, nil, "clipped"},
+		{"payload_embedded_tokens", usageKey, nil, map[string]any{"attributes": map[string]any{"gen_ai.usage.total_tokens": 120}}, nil, "clipped"},
+		{"normalized_prefixed_tokens", usageKey, map[string]any{"attributes.gen_ai.usage.total_tokens": 120}, nil, nil, "clipped"},
+		{"normalized_embedded_tokens", usageKey, map[string]any{"attributes": map[string]any{"gen_ai.usage.total_tokens": 120}}, nil, nil, "clipped"},
+		{"prefixed_null_can_shadow", usageKey, map[string]any{"attributes.gen_ai.usage.total_tokens": nil, "gen_ai.usage.total_tokens": 120}, nil, nil, "clipped"},
+		{"unrelated_alternate_attributes", usageKey, map[string]any{"attributes": map[string]any{"duration": 8}},
+			map[string]any{"attributes.debug": true}, nil, "complete"},
 	} {
 		t.Run(example.name, func(t *testing.T) {
 			attrs, err := json.Marshal(example.attrs)
@@ -279,6 +288,8 @@ func TestOceanBaseOutlineSignalsClippedPricingEvidence(t *testing.T) {
 			require.NoError(t, json.Unmarshal([]byte(body), &projected))
 			if example.name == "payload_usage" {
 				require.JSONEq(t, `{"total":120}`, projected[usageKey].(string))
+			} else if example.name == "whole_object_replacement" {
+				require.JSONEq(t, `{"keep":null}`, projected[usageKey].(string))
 			} else {
 				require.Equal(t, example.expected, projected[example.key])
 			}

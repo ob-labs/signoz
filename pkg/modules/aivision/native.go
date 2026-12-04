@@ -147,31 +147,32 @@ type outlineFields struct {
 	environmentClipped string
 }
 
+// JSON Merge Patch recursively merges object-valued fields. First deleting
+// every normalized key from the legacy object gives the same shallow overlay
+// as project_observation, including whole-object replacement and explicit
+// nulls. When all legacy keys are already shadowed, read normalized attributes
+// directly without rebuilding the row's potentially large input and output.
+const outlineNormalized = "COALESCE(NULLIF(NULLIF(trace_span.attributes, ''), 'null'), '{}')"
+const outlinePayload = "COALESCE(NULLIF(trace_span.payload, ''), '{}')"
+const outlineEffectiveAttributes = "CASE WHEN JSON_CONTAINS(COALESCE(JSON_KEYS(" + outlineNormalized +
+	"), JSON_ARRAY()), COALESCE(JSON_KEYS(outline_payload.legacy_attrs), JSON_ARRAY())) = 1 THEN " + outlineNormalized +
+	" ELSE JSON_MERGE_PRESERVE(JSON_MERGE_PATCH(COALESCE(outline_payload.legacy_attrs, '{}'), " +
+	"(SELECT COALESCE(JSON_OBJECTAGG(attr_key, NULL), JSON_OBJECT()) FROM JSON_TABLE(JSON_KEYS(" + outlineNormalized +
+	"), '$[*]' COLUMNS(attr_key TEXT PATH '$')) AS normalized_keys)), " + outlineNormalized + ") END"
+
 func traceOutlineFields(column, alias string, scalars, environment, pricingScalars, pricingObjects []string) outlineFields {
-	var args, columns, payloadColumns, pricingClipped, environmentClipped []string
-	// Expand each allowlist in one pass over its document. Keep payload I/O
-	// in storage and read only the keys the canonical projection can inherit.
+	var args, columns, pricingClipped, environmentClipped []string
 	const scalarTypes = "'STRING','INTEGER','UNSIGNED INTEGER','DOUBLE','DECIMAL','BOOLEAN'"
-	add := func(key, kinds string, maxBytes int, inherit bool) (string, string) {
+	add := func(key, kinds string, maxBytes int, typed bool) (string, string) {
 		field := fmt.Sprintf("field_%d", len(columns))
-		path := fmt.Sprintf(`$."%s"`, key)
-		columns = append(columns, fmt.Sprintf("%s JSON PATH '%s' NULL ON EMPTY NULL ON ERROR", field, path))
+		columns = append(columns, fmt.Sprintf(`%s JSON PATH '$."%s"' NULL ON EMPTY NULL ON ERROR`, field, key))
 		value := alias + "." + field
-		if inherit && column == "attributes" {
-			// JSON_TABLE maps both an absent key and JSON null to SQL NULL.
-			// An explicit null in normalized attributes must mask the fallback.
-			columns = append(columns, fmt.Sprintf("has_%s INT EXISTS PATH '%s'", field, path))
-			payloadColumns = append(payloadColumns, fmt.Sprintf(
-				`%s JSON PATH '$.attributes."%s"' NULL ON EMPTY NULL ON ERROR`, field, key))
-			value = fmt.Sprintf("(CASE WHEN %s.has_%s = 1 THEN %s ELSE outline_legacy.%s END)", alias, field, value, field)
-		}
 		unquoted := "JSON_UNQUOTE(" + value + ")"
 		validType := fmt.Sprintf("JSON_TYPE(%s) IN (%s)", value, kinds)
 		oversize := fmt.Sprintf("OCTET_LENGTH(%s) > %d", unquoted, maxBytes)
 		projected := unquoted
-		if inherit && kinds == scalarTypes {
-			// A numeric model cannot make a routing decision billable. Preserve
-			// scalar JSON types when canonical pricing inspects them.
+		if typed && kinds == scalarTypes {
+			// A numeric model cannot make a routing decision billable.
 			projected = value
 		}
 		bounded := fmt.Sprintf("CASE WHEN %s AND OCTET_LENGTH(%s) <= %d THEN %s END", validType, unquoted, maxBytes, projected)
@@ -179,48 +180,46 @@ func traceOutlineFields(column, alias string, scalars, environment, pricingScala
 		return validType, oversize
 	}
 	for _, key := range scalars {
-		// Environment belongs to the selected root. Legacy root flags must
-		// participate in the same precedence as its environment aliases.
 		rootFlag := key == "langfuse.internal.is_app_root" || key == "langfuse.internal.as_root"
 		add(key, scalarTypes, 512, rootFlag)
 	}
 	for _, key := range environment {
 		validType, oversize := add(key, "'STRING'", 512, true)
-		// Non-string environment values are ignored by the canonical resolver.
 		environmentClipped = append(environmentClipped, "("+validType+" AND "+oversize+")")
 	}
 	addPricing := func(key, kinds string, maxBytes int) {
 		validType, oversize := add(key, kinds, maxBytes, true)
-		// Omitting an unsupported value could expose a lower-priority model,
-		// kind or provenance alias that full detail would have masked.
 		pricingClipped = append(pricingClipped, "(NOT ("+validType+") OR "+oversize+")")
+		// normalize_usage can inherit this key from an embedded map or a
+		// prefixed alias. Presence alone is sufficient to decline additivity.
+		for _, path := range []string{fmt.Sprintf(`$.attributes."%s"`, key), fmt.Sprintf(`$."attributes.%s"`, key)} {
+			field := fmt.Sprintf("alternate_%d", len(columns))
+			columns = append(columns, fmt.Sprintf("%s INT EXISTS PATH '%s'", field, path))
+			pricingClipped = append(pricingClipped, alias+"."+field+" = 1")
+		}
 	}
 	for _, key := range pricingScalars {
 		addPricing(key, scalarTypes, 512)
 	}
-	// OpenTelemetry providers may store these objects directly or as JSON
-	// strings. Canonical usage accepts both forms.
 	for _, key := range pricingObjects {
 		addPricing(key, "'OBJECT','STRING'", 4096)
 	}
 	projection := "JSON_OBJECT(" + strings.Join(args, ", ") + ") AS " + column
-	join := ", JSON_TABLE(COALESCE(NULLIF(trace_span." + column +
-		", ''), '{}'), '$' COLUMNS (" + strings.Join(columns, ", ") + ")) AS " + alias
-	if len(payloadColumns) > 0 {
-		// Full detail also applies legacy flattened resource attributes from
-		// the payload after normalized resource fields. Decline an environment
-		// attestation in that case without transferring the original payload.
+	document := "COALESCE(NULLIF(trace_span." + column + ", ''), '{}')"
+	var join string
+	if column == "attributes" {
+		document = outlineEffectiveAttributes
+		payloadColumns := []string{"legacy_attrs JSON PATH '$.attributes' NULL ON EMPTY NULL ON ERROR"}
 		for i, key := range outlineResourceEnvironmentKeys {
-			field := fmt.Sprintf("flat_resource_%d", i)
-			payloadColumns = append(payloadColumns, fmt.Sprintf(
-				`%s INT EXISTS PATH '$."resource.attributes.%s"'`, field, key))
-			environmentClipped = append(environmentClipped, "outline_legacy."+field+" = 1")
+			field := fmt.Sprintf("flat_env_%d", i)
+			payloadColumns = append(payloadColumns, fmt.Sprintf(`%s INT EXISTS PATH '$."resource.attributes.%s"'`, field, key))
+			environmentClipped = append(environmentClipped, "outline_payload."+field+" = 1")
 		}
-		join += ", JSON_TABLE(COALESCE(NULLIF(trace_span.payload, ''), '{}'), '$' COLUMNS (" +
-			strings.Join(payloadColumns, ", ") + ")) AS outline_legacy"
+		join = ", JSON_TABLE(" + outlinePayload + ", '$' COLUMNS (" + strings.Join(payloadColumns, ", ") + ")) AS outline_payload"
 		projection += ", CASE WHEN " + strings.Join(pricingClipped, " OR ") +
 			" THEN 'clipped' ELSE 'complete' END AS outline_pricing_evidence"
 	}
+	join += ", JSON_TABLE(" + document + ", '$' COLUMNS (" + strings.Join(columns, ", ") + ")) AS " + alias
 	return outlineFields{projection, join, strings.Join(environmentClipped, " OR ")}
 }
 
