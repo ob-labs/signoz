@@ -957,9 +957,13 @@ func skillSpanPredicateSQL() string {
 	// Extract the argument candidates together instead of reparsing the same
 	// potentially large attribute document for each supported argument key.
 	arguments := `JSON_EXTRACT(attributes, '$."agentic.tool.call.arguments"', '$."gen_ai.tool.call.arguments"', '$."gen_ai.tool.call.input"')`
+	skillName := `JSON_EXTRACT(attributes, '$."gen_ai.skill.name"')`
 	return "(" +
 		traceAttributeTextSQL("agentic.tool.type") + " = 'skill' OR " +
 		"COALESCE(" + traceAttributeTextSQL("agentic.skill.name") + ", '') != '' OR " +
+		"(" + traceAttributeTextSQL("gen_ai.operation.name") + " = 'execute_tool' AND " +
+		traceAttributeTextSQL("gen_ai.tool.name") + " = 'load_skill' AND " +
+		"JSON_TYPE(" + skillName + ") = 'STRING' AND TRIM(JSON_UNQUOTE(" + skillName + ")) != '') OR " +
 		"POSITION('SKILL.md' IN " + arguments + ") > 0)"
 }
 

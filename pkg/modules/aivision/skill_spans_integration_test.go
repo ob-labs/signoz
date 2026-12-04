@@ -91,6 +91,37 @@ func TestOceanBaseSkillSpans(t *testing.T) {
 		require.Equal(t, "deploy", spans[0].(map[string]any)["attributes"].(map[string]any)["agentic.skill.name"])
 	})
 
+	t.Run("otel_named_loads_without_paths", func(t *testing.T) {
+		const scope = "otel-skill-loads"
+		attributes := []map[string]any{
+			{"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "load_skill", "gen_ai.skill.name": "code-review", "gen_ai.tool.call.arguments": `{"name":"code-review"}`},
+			{"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "load_skill", "gen_ai.skill.name": "code-review"},
+			{"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "read_file", "gen_ai.tool.call.arguments": `{"path":"/skills/reader-control/SKILL.md"}`},
+			{"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "read_skill_resource", "gen_ai.skill.name": "code-review", "gen_ai.skill.resource.name": "references/policy.md"},
+			{"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "execute_command", "gen_ai.skill.name": "code-review", "gen_ai.skill.resource.name": "scripts/check.py"},
+			{"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "search", "gen_ai.skill.name": "code-review"},
+			{"gen_ai.operation.name": "chat", "gen_ai.tool.name": "load_skill", "gen_ai.skill.name": "code-review"},
+			{"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "load_skill", "gen_ai.skill.name": " "},
+			{"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "load_skill"},
+			{"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "load_skill", "gen_ai.skill.name": nil},
+			{"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "load_skill", "gen_ai.skill.name": 42},
+		}
+		spans := make([]tracePageIntegrationSpan, 0, len(attributes))
+		for index, attrs := range attributes {
+			span, _ := fixture.pair(scope, index+1)
+			span.attributes = attrs
+			spans = append(spans, span)
+		}
+		fixture.insert(t, spans)
+		result := query(t, scope, nil)
+		require.EqualValues(t, 3, result["spanMeta"].(map[string]any)["totalItems"])
+		var ids []string
+		for _, value := range result["spans"].([]any) {
+			ids = append(ids, value.(map[string]any)["span_id"].(string))
+		}
+		require.ElementsMatch(t, []string{spans[0].spanID, spans[1].spanID, spans[2].spanID}, ids)
+	})
+
 	t.Run("argument_shapes_match_previous_predicate", func(t *testing.T) {
 		previous := "(" +
 			traceAttributeTextSQL("agentic.tool.type") + " = 'skill' OR " +
