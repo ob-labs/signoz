@@ -166,6 +166,61 @@ func TestOceanBaseNativeTracePage(t *testing.T) {
 		require.Len(t, outline.Spans, 4)
 	})
 
+	t.Run("no_preview_sdk_updates", func(t *testing.T) {
+		const space = "sdk-updates"
+		root, child := fixture.pair(space, 1)
+		root.attributes["langfuse.observation.input"] = strings.Repeat("x", maxTracePreviewSourceBytes)
+		root.attributes["gen_ai.user.id"] = "probe-user"
+		root.attributes["langfuse.trace.tags"] = []string{"probe-tag", "second"}
+		child.attributes["langfuse.user.id"] = "current"
+		clear := child
+		clear.spanID = "fffffffffffffff4"
+		clear.attributes = map[string]any{"gen_ai.user.id": nil, "user.id": "shadowed", "langfuse.trace.tags": nil}
+		wide := child
+		wide.spanID = "fffffffffffffff5"
+		wide.attributes = map[string]any{"user.id": strings.Repeat("界", 171), "langfuse.trace.tags": []string{strings.Repeat("界", 1366)}}
+		fixture.insert(t, []tracePageIntegrationSpan{root, child, clear, wide})
+		// Legacy rows can wrap the span payload in a JSON string. Normalized
+		// attributes overwrite individual legacy keys, including with null.
+		payload, err := json.Marshal(`{"attributes":{"langfuse.user.id":"old","user.id":9007199254740993,"langfuse.trace.tags":"[\"historical\"]"}}`)
+		require.NoError(t, err)
+		_, err = db.Exec("UPDATE "+table+" SET payload=? WHERE trace_id=? AND span_id IN (?,?) AND space_id=?",
+			string(payload), root.traceID, child.spanID, clear.spanID, space)
+		require.NoError(t, err)
+
+		params := nativeListParams{From: fixture.start.UnixMilli(), To: fixture.start.Add(time.Minute).UnixMilli(),
+			SpaceID: space, User: "subject", AgentProduct: "Codex", TraceOutline: true,
+			Filters: []nativeFilter{{Field: "resource.attributes.aivision.agent.id", Op: "=", Value: "agent"}},
+		}
+		store := NewModule(settings, backend, nil, cfg).store
+		outline, err := store.getTraceDetail(ctx, fixture.org, root.traceID, params)
+		require.NoError(t, err)
+		require.False(t, outline.FullPreviewAvailable)
+		require.Len(t, outline.Spans, 4)
+		attrs := map[string]map[string]any{}
+		for _, span := range outline.Spans {
+			require.NotContains(t, span, "payload")
+			attributes := span["attributes"].(map[string]any)
+			require.NotContains(t, attributes, "langfuse.observation.input")
+			attrs[span["span_id"].(string)] = attributes
+		}
+		require.Equal(t, "probe-user", attrs[root.spanID]["gen_ai.user.id"])
+		require.Equal(t, []any{"probe-tag", "second"}, attrs[root.spanID]["langfuse.trace.tags"])
+		require.NotContains(t, attrs[root.spanID], "user.id")
+		require.Equal(t, "current", attrs[child.spanID]["langfuse.user.id"])
+		require.Equal(t, json.Number("9007199254740993"), attrs[child.spanID]["user.id"])
+		require.Equal(t, `["historical"]`, attrs[child.spanID]["langfuse.trace.tags"])
+		require.NotContains(t, attrs[child.spanID], "gen_ai.user.id")
+		require.Equal(t, "shadowed", attrs[clear.spanID]["user.id"])
+		for _, tc := range []struct{ id, key string }{
+			{clear.spanID, "gen_ai.user.id"}, {clear.spanID, "langfuse.trace.tags"},
+			{wide.spanID, "user.id"}, {wide.spanID, "langfuse.trace.tags"},
+		} {
+			require.Contains(t, attrs[tc.id], tc.key)
+			require.Nil(t, attrs[tc.id][tc.key])
+		}
+	})
+
 	t.Run("compact_outline_above_4096", func(t *testing.T) {
 		const space = "compact-outline"
 		root, child := fixture.pair(space, 1)

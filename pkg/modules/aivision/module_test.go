@@ -41,10 +41,12 @@ func TestTraceOutlineReadsBoundedMetadataAndKeepsTheParentAndScope(t *testing.T)
 		{Name: "trace_id", Type: "String"}, {Name: "span_id", Type: "String"},
 		{Name: "parent_span_id", Type: "String"}, {Name: "resource_attributes", Type: "String"},
 		{Name: "attributes", Type: "String"}, {Name: "preview_source_bytes", Type: "Int64"},
+		{Name: "outline_trace_update_keys", Type: "String"},
 	}
 	rows := telemetrystore.AdaptClickHouseRows(telemetrystore.WrapRows(cmock.NewRows(columns, [][]any{
 		{"trace-a", "span-a", "parent-a", `{"aivision.space.id":"space-a","aivision.agent.id":"agent-a"}`,
-			`{"langfuse.internal.is_app_root":"true","langfuse.observation.level":"ERROR","langfuse.observation.status_message":"Tool failed","langfuse.observation.usage_details":"{\"input\":1}","langfuse.observation.cost_details":"{\"total\":0.1}","aivision.billing.mode":"subscription","gen_ai.request.model":null}`, int64(maxTracePreviewSourceBytes)},
+			`{"langfuse.internal.is_app_root":"true","langfuse.observation.level":"ERROR","langfuse.observation.status_message":"Tool failed","langfuse.observation.usage_details":"{\"input\":1}","langfuse.observation.cost_details":"{\"total\":0.1}","aivision.billing.mode":"subscription","gen_ai.request.model":null,"gen_ai.user.id":null,"langfuse.user.id":null,"langfuse.trace.tags":["probe-tag"]}`,
+			int64(maxTracePreviewSourceBytes), "gen_ai.user.id langfuse.trace.tags"},
 	})), nil)
 	store := oceanBaseStore{
 		cfg: config{TablePrefix: "test", MaxLimit: 10000},
@@ -53,6 +55,9 @@ func TestTraceOutlineReadsBoundedMetadataAndKeepsTheParentAndScope(t *testing.T)
 			require.True(t, found)
 			require.Contains(t, projection, "parent_span_id")
 			require.Contains(t, projection, "langfuse.internal.is_app_root")
+			for _, key := range []string{"gen_ai.user.id", "langfuse.user.id", "user.id", "langfuse.trace.tags"} {
+				require.Contains(t, projection, "'"+key+"'")
+			}
 			require.Contains(t, projection, "langfuse.observation.level")
 			require.Contains(t, projection, "langfuse.observation.status_message")
 			require.Contains(t, projection, "langfuse.observation.usage_details")
@@ -84,11 +89,16 @@ func TestTraceOutlineReadsBoundedMetadataAndKeepsTheParentAndScope(t *testing.T)
 	require.Equal(t, "outline", result.View)
 	require.True(t, result.FullPreviewAvailable)
 	require.NotContains(t, result.Spans[0], "preview_source_bytes")
+	require.NotContains(t, result.Spans[0], "outline_trace_update_keys")
 	require.Equal(t, "trace-a", result.TraceID)
 	require.Len(t, result.Spans, 1)
 	require.Equal(t, "parent-a", result.Spans[0]["parent_span_id"])
 	require.Equal(t, map[string]any{"aivision.space.id": "space-a", "aivision.agent.id": "agent-a"}, result.Spans[0]["resource"])
 	attrs := result.Spans[0]["attributes"].(map[string]any)
+	require.Contains(t, attrs, "gen_ai.user.id")
+	require.Nil(t, attrs["gen_ai.user.id"])
+	require.NotContains(t, attrs, "langfuse.user.id")
+	require.Equal(t, []any{"probe-tag"}, attrs["langfuse.trace.tags"])
 	require.Equal(t, "ERROR", attrs["langfuse.observation.level"])
 	require.Equal(t, "Tool failed", attrs["langfuse.observation.status_message"])
 	require.Equal(t, `{"input":1}`, attrs["langfuse.observation.usage_details"])

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -92,7 +93,8 @@ var nativeTraceOutlineProjection = `trace_id, span_id, parent_span_id,
 	service_name, scope_name, scope_version,
 	user_id, space_id, agent_product, session_id, ` +
 	nativeOutlineResource.projection + ", " + nativeOutlineAttribute.projection + ", " + nativeOutlineEnvironmentProjection +
-	", " + nativeSpanSourceBytesSQL() + " AS preview_source_bytes, " + nativeSpanRevision
+	", " + nativeOutlineAttribute.traceUpdateKeys + " AS outline_trace_update_keys, " +
+	nativeSpanSourceBytesSQL() + " AS preview_source_bytes, " + nativeSpanRevision
 
 var nativeOutlineEnvironmentProjection = "CASE WHEN " + nativeOutlineResource.environmentClipped +
 	" OR " + nativeOutlineAttribute.environmentClipped + " THEN 'clipped' ELSE 'complete' END AS outline_environment_evidence"
@@ -145,6 +147,7 @@ type outlineFields struct {
 	projection         string
 	join               string
 	environmentClipped string
+	traceUpdateKeys    string
 }
 
 // JSON Merge Patch recursively merges object-valued fields. First deleting
@@ -169,6 +172,7 @@ const outlineEffectiveAttributes = "CASE WHEN JSON_CONTAINS(COALESCE(JSON_KEYS("
 
 func traceOutlineFields(column, alias string, scalars, environment, pricingScalars, pricingObjects []string) outlineFields {
 	var args, columns, pricingClipped, environmentClipped []string
+	var traceUpdateKeys string
 	const scalarTypes = "'STRING','INTEGER','UNSIGNED INTEGER','DOUBLE','DECIMAL','BOOLEAN'"
 	add := func(key, kinds string, maxBytes int, typed bool) (string, string) {
 		field := fmt.Sprintf("field_%d", len(columns))
@@ -219,7 +223,34 @@ func traceOutlineFields(column, alias string, scalars, environment, pricingScala
 	for _, key := range pricingObjects {
 		addPricing(key, "'OBJECT','STRING'", 4096)
 	}
-	projection := "JSON_OBJECT(" + strings.Join(args, ", ") + ") AS " + column
+	if column == "attributes" {
+		// SDK trace updates can come from any observation. Preserve their
+		// JSON types and distinguish an explicit clear from a missing key.
+		var present []string
+		for _, update := range []struct {
+			key      string
+			maxBytes int
+		}{
+			{"gen_ai.user.id", 512}, {"langfuse.user.id", 512}, {"user.id", 512},
+			{"langfuse.trace.tags", 4096},
+		} {
+			field := fmt.Sprintf("field_%d", len(columns))
+			columns = append(columns,
+				fmt.Sprintf(`%s JSON PATH '$."%s"' NULL ON EMPTY NULL ON ERROR`, field, update.key),
+				fmt.Sprintf(`has_%s INT EXISTS PATH '$."%s"'`, field, update.key))
+			value := alias + "." + field
+			args = append(args, "'"+update.key+"'", fmt.Sprintf("CASE WHEN OCTET_LENGTH(JSON_UNQUOTE(%s)) <= %d THEN %s END", value, update.maxBytes, value))
+			present = append(present, fmt.Sprintf("IF(%s.has_%s = 1, '%s', NULL)", alias, field, update.key))
+		}
+		traceUpdateKeys = "CONCAT_WS(' ', " + strings.Join(present, ", ") + ")"
+	}
+	projectedObject := "JSON_OBJECT(" + strings.Join(args, ", ") + ")"
+	if column == "attributes" {
+		// Decode the projected JSON with UseNumber, like the full span's TEXT
+		// column. A database JSON result would round large numeric SDK IDs.
+		projectedObject = "CAST(" + projectedObject + " AS CHAR)"
+	}
+	projection := projectedObject + " AS " + column
 	document := "COALESCE(NULLIF(trace_span." + column + ", ''), '{}')"
 	var join string
 	if column == "attributes" {
@@ -235,7 +266,7 @@ func traceOutlineFields(column, alias string, scalars, environment, pricingScala
 			" THEN 'clipped' ELSE 'complete' END AS outline_pricing_evidence"
 	}
 	join += ", JSON_TABLE(" + document + ", '$' COLUMNS (" + strings.Join(columns, ", ") + ")) AS " + alias
-	return outlineFields{projection, join, strings.Join(environmentClipped, " OR ")}
+	return outlineFields{projection, join, strings.Join(environmentClipped, " OR "), traceUpdateKeys}
 }
 
 func (store *oceanBaseStore) listTraces(ctx context.Context, orgID string, params nativeListParams) (nativeTraceListResponse, error) {
@@ -422,10 +453,15 @@ func (store *oceanBaseStore) readTraceOutline(ctx context.Context, traceID, quer
 		if row["outline_pricing_evidence"] == nil {
 			delete(row, "outline_pricing_evidence")
 		}
+		// A later explicit null clears an earlier trace update. An oversized
+		// update also masks stale values without returning a partial ID or tag.
+		keys, _ := row["outline_trace_update_keys"].(string)
+		delete(row, "outline_trace_update_keys")
+		present := strings.Fields(keys)
 		for _, column := range []string{"attributes", "resource_attributes"} {
 			attributes, _ := row[column].(map[string]any)
 			for key, value := range attributes {
-				if value == nil {
+				if value == nil && !(column == "attributes" && slices.Contains(present, key)) {
 					delete(attributes, key)
 				}
 			}
