@@ -290,11 +290,12 @@ func TestOceanBaseOutlineSignalsClippedPricingEvidence(t *testing.T) {
 			require.Equal(t, example.marker, marker)
 			var projected map[string]any
 			require.NoError(t, json.Unmarshal([]byte(body), &projected))
-			if example.name == "payload_usage" {
+			switch example.name {
+			case "payload_usage":
 				require.JSONEq(t, `{"total":120}`, projected[usageKey].(string))
-			} else if example.name == "whole_object_replacement" {
+			case "whole_object_replacement":
 				require.JSONEq(t, `{"keep":null}`, projected[usageKey].(string))
-			} else {
+			default:
 				require.Equal(t, example.expected, projected[example.key])
 			}
 		})
