@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -67,9 +68,9 @@ func TestTraceOutlineReadsBoundedMetadataAndKeepsTheParentAndScope(t *testing.T)
 			require.Contains(t, projection, nativeSpanSourceBytesSQL()+" AS preview_source_bytes")
 			require.NotContains(t, strings.Replace(projection, nativeSpanSourceBytesSQL(), "", 1), "payload")
 			require.NotContains(t, projection, "observation.input")
-			require.Equal(t, 2, strings.Count(query, "JSON_TABLE("))
+			require.Equal(t, 3, strings.Count(query, "JSON_TABLE("))
 			require.Contains(t, query, "JSON_TABLE(COALESCE(NULLIF(trace_span.attributes, ''), '{}')")
-			require.Contains(t, query, "LIMIT 4097")
+			require.Contains(t, query, "LIMIT 10001")
 			require.Contains(t, args, "space-a")
 			require.Contains(t, args, "agent-a")
 			require.Contains(t, args, "trace-a")
@@ -120,6 +121,62 @@ func TestTraceOutlineRequiresBothPreviewLimits(t *testing.T) {
 			require.Equal(t, tc.available, result.FullPreviewAvailable)
 			for _, span := range result.Spans {
 				require.NotContains(t, span, "preview_source_bytes")
+			}
+		})
+	}
+}
+
+type outlineReadCounter struct {
+	telemetrystore.Rows
+	read int
+}
+
+func (r *outlineReadCounter) Scan(values ...any) error {
+	r.read++
+	return r.Rows.Scan(values...)
+}
+
+func TestTraceOutlineBoundsCompactTracesByRowsAndEncodedBytes(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		spans, configured, width int
+		wantSuccess              bool
+	}{
+		{"compact 4097", 4097, 10000, 0, true},
+		{"exact default ceiling", 10000, 10000, 0, true},
+		{"ceiling with larger storage setting", 10001, 20000, 0, false},
+		{"lower storage setting", 257, 256, 0, false},
+		{"wide projected metadata", 5000, 10000, 8192, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			values := make([][]any, tc.spans)
+			name := strings.Repeat("x", tc.width)
+			for i := range values {
+				values[i] = []any{fmt.Sprintf("%016x", i+1), name, int64(0)}
+			}
+			rows := &outlineReadCounter{Rows: telemetrystore.AdaptClickHouseRows(telemetrystore.WrapRows(cmock.NewRows(
+				[]cmock.ColumnType{{Name: "span_id", Type: "String"}, {Name: "name", Type: "String"}, {Name: "preview_source_bytes", Type: "Int64"}},
+				values,
+			)), nil)}
+			store := oceanBaseStore{cfg: config{TablePrefix: "test", MaxLimit: tc.configured}, telemetryStore: nativeJSONTestStore{
+				rows: rows, checkQuery: func(query string, _ []any) {
+					require.Contains(t, query, fmt.Sprintf("LIMIT %d", min(tc.configured, maxTraceOutlineSpans)+1))
+				},
+			}}
+			result, err := store.getTraceDetail(context.Background(), "org", "trace", nativeListParams{
+				From: 1, To: 2, SpaceID: "space", TraceOutline: true,
+			})
+			if tc.wantSuccess {
+				require.NoError(t, err)
+				require.Len(t, result.Spans, tc.spans)
+				require.Equal(t, fmt.Sprintf("%016x", tc.spans), result.Spans[tc.spans-1]["span_id"])
+				require.False(t, result.FullPreviewAvailable)
+				return
+			}
+			require.ErrorIs(t, err, errTraceWindowPayloadBudget)
+			require.Empty(t, result.Spans)
+			if tc.width > 0 {
+				require.Less(t, rows.read, tc.spans, "stop scanning as soon as the wire budget is exhausted")
 			}
 		})
 	}
@@ -180,41 +237,93 @@ func TestOceanBaseOutlineSignalsClippedPricingEvidence(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 
-	query := "SELECT " + nativeOutlineAttributeProjection +
-		" FROM (SELECT ? AS attributes) AS trace_span" + nativeOutlineAttributeJoin
+	query := "SELECT " + nativeOutlineAttribute.projection +
+		" FROM (SELECT ? AS attributes, ? AS payload) AS trace_span" + nativeOutlineAttribute.join
+	const usageKey = "langfuse.observation.usage_details"
 	large := map[string]any{"total": 120, "padding": strings.Repeat("x", 4096)}
 	encoded, err := json.Marshal(large)
 	require.NoError(t, err)
+	atLimit := strings.Repeat(" ", 4083) + `{"total":120}`
 	for _, example := range []struct {
-		name    string
-		attrs   map[string]any
-		clipped bool
+		name     string
+		key      string
+		attrs    map[string]any
+		legacy   map[string]any
+		expected any
+		marker   string
 	}{
-		{"absent", map[string]any{}, false},
-		{"at_limit", map[string]any{"langfuse.observation.usage_details": strings.Repeat(" ", 4083) + `{"total":120}`}, false},
-		{"object", map[string]any{"langfuse.observation.usage_details": large}, true},
-		{"string", map[string]any{"langfuse.observation.usage_details": string(encoded)}, true},
-		{"model", map[string]any{"agentic.decision.model": strings.Repeat("m", 513)}, true},
-		{"unrelated", map[string]any{"langfuse.observation.input": strings.Repeat("x", 20000)}, false},
+		{"absent", usageKey, nil, nil, nil, "complete"},
+		{"at_limit", usageKey, map[string]any{usageKey: atLimit}, nil, atLimit, "complete"},
+		{"object", usageKey, map[string]any{usageKey: large}, nil, nil, "clipped"},
+		{"string", usageKey, map[string]any{usageKey: string(encoded)}, nil, nil, "clipped"},
+		{"model", "agentic.decision.model", map[string]any{"agentic.decision.model": strings.Repeat("m", 513)}, nil, nil, "clipped"},
+		{"unrelated", usageKey, map[string]any{"langfuse.observation.input": strings.Repeat("x", 20000)}, nil, nil, "complete"},
+		{"payload_usage", usageKey, nil, map[string]any{usageKey: map[string]any{"total": 120}}, nil, "complete"},
+		{"payload_kind", "langfuse.observation.type", nil, map[string]any{"langfuse.observation.type": "GENERATION"}, "GENERATION", "complete"},
+		{"payload_root", "langfuse.internal.as_root", nil, map[string]any{"langfuse.internal.as_root": true}, true, "complete"},
+		{"numeric_model", "agentic.decision.model", nil, map[string]any{"agentic.decision.model": 7}, float64(7), "complete"},
+		{"unsupported_kind", "langfuse.observation.type", map[string]any{"langfuse.observation.type": []string{"bad"}}, nil, nil, "clipped"},
+		{"payload_oversized", usageKey, nil, map[string]any{usageKey: large}, nil, "clipped"},
+		{"shadowed_payload", usageKey, map[string]any{usageKey: "current"}, map[string]any{usageKey: large}, "current", "complete"},
+		{"explicit_null_masks_payload", usageKey, map[string]any{usageKey: nil}, map[string]any{usageKey: large}, nil, "complete"},
 	} {
 		t.Run(example.name, func(t *testing.T) {
 			attrs, err := json.Marshal(example.attrs)
 			require.NoError(t, err)
-			var body string
-			var marker sql.NullString
-			require.NoError(t, db.QueryRow(query, string(attrs)).Scan(&body, &marker))
-			require.Equal(t, example.clipped, marker.Valid)
+			payload, err := json.Marshal(map[string]any{"attributes": example.legacy})
+			require.NoError(t, err)
+			var body, marker string
+			require.NoError(t, db.QueryRow(query, string(attrs), string(payload)).Scan(&body, &marker))
+			require.Equal(t, example.marker, marker)
 			var projected map[string]any
 			require.NoError(t, json.Unmarshal([]byte(body), &projected))
-			if example.clipped {
-				require.Equal(t, "clipped", marker.String)
-				for key := range example.attrs {
-					require.Nil(t, projected[key])
-				}
+			if example.name == "payload_usage" {
+				require.JSONEq(t, `{"total":120}`, projected[usageKey].(string))
+			} else {
+				require.Equal(t, example.expected, projected[example.key])
 			}
-			if example.name == "at_limit" {
-				require.Equal(t, example.attrs["langfuse.observation.usage_details"], projected["langfuse.observation.usage_details"])
-			}
+		})
+	}
+}
+
+// Exercise the same two projections and the shared per-row environment marker
+// as the trace drawer, including types, byte bounds and legacy precedence.
+func TestOceanBaseOutlineEnvironmentEvidence(t *testing.T) {
+	dsn := os.Getenv("SIGNOZ_TEST_OCEANBASE_DSN")
+	if dsn == "" {
+		t.Skip("set SIGNOZ_TEST_OCEANBASE_DSN for a real OceanBase integration test")
+	}
+	db, err := sql.Open("mysql", dsn)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	query := "SELECT " + nativeOutlineResource.projection + ", " + nativeOutlineAttribute.projection + ", " +
+		nativeOutlineEnvironmentProjection +
+		" FROM (SELECT ? AS resource_attributes, ? AS attributes, ? AS payload) AS trace_span" +
+		nativeOutlineResource.join + nativeOutlineAttribute.join
+	for _, tc := range []struct {
+		name, resource, attrs, payload string
+		wantResource, wantAttr         any
+		marker                         string
+	}{
+		{"empty", "{}", "{}", "{}", nil, nil, "complete"},
+		{"resource", `{"ant.agent.env":"local"}`, "{}", "{}", "local", nil, "complete"},
+		{"numeric", `{"ant.agent.env":123}`, `{"langfuse.environment":123}`, "{}", nil, nil, "complete"},
+		{"payload", "{}", "{}", `{"attributes":{"langfuse.environment":" Prod "}}`, nil, " Prod ", "complete"},
+		{"current", "{}", `{"langfuse.environment":"current"}`, `{"attributes":{"langfuse.environment":"old"}}`, nil, "current", "complete"},
+		{"null", "{}", `{"langfuse.environment":null}`, `{"attributes":{"langfuse.environment":"old"}}`, nil, nil, "complete"},
+		{"oversized", `{"ant.agent.env":"local"}`, `{"langfuse.environment":"` + strings.Repeat("界", 171) + `"}`, "{}", "local", nil, "clipped"},
+		{"flat_resource", "{}", "{}", `{"resource.attributes.deployment.environment.name":"old"}`, nil, nil, "clipped"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var resource, attrs, pricingMarker, marker string
+			require.NoError(t, db.QueryRow(query, tc.resource, tc.attrs, tc.payload).Scan(&resource, &attrs, &pricingMarker, &marker))
+			require.Equal(t, tc.marker, marker)
+			require.Equal(t, "complete", pricingMarker)
+			var resourceValues, attrValues map[string]any
+			require.NoError(t, json.Unmarshal([]byte(resource), &resourceValues))
+			require.NoError(t, json.Unmarshal([]byte(attrs), &attrValues))
+			require.Equal(t, tc.wantResource, resourceValues["ant.agent.env"])
+			require.Equal(t, tc.wantAttr, attrValues["langfuse.environment"])
 		})
 	}
 }

@@ -73,32 +73,36 @@ func (store *oceanBaseStore) queryRows(ctx context.Context, sql string, args ...
 	raw := result.Value.(*qbtypes.RawData)
 	rows := make([]map[string]any, 0, len(raw.Rows))
 	for _, row := range raw.Rows {
-		for column, value := range row.Data {
-			// These physical TEXT columns contain OTLP JSON. Their interpretation
-			// is a domain concern; nullable/numeric/time scanning stays in querier.
-			if typed, ok := value.(telemetrystoretypes.JSONValue); ok {
-				row.Data[column] = map[string]any(typed)
-				continue
-			}
-			if column == "attributes" || column == "resource_attributes" || column == "events" || column == "links" || column == "payload" || column == "body_json" {
-				if text, ok := value.(string); ok {
-					// OTLP nanosecond timestamps and int64 attributes exceed the
-					// exact range of float64. Preserve their original JSON numbers.
-					decoder := json.NewDecoder(strings.NewReader(text))
-					decoder.UseNumber()
-					var decoded any
-					if decoder.Decode(&decoded) == nil {
-						var trailing any
-						if decoder.Decode(&trailing) == io.EOF {
-							row.Data[column] = decoded
-						}
+		decodeNativeColumns(row.Data)
+		rows = append(rows, row.Data)
+	}
+	return rows, nil
+}
+
+func decodeNativeColumns(row map[string]any) {
+	for column, value := range row {
+		// These physical TEXT columns contain OTLP JSON. Their interpretation
+		// is a domain concern; nullable/numeric/time scanning stays in querier.
+		if typed, ok := value.(telemetrystoretypes.JSONValue); ok {
+			row[column] = map[string]any(typed)
+			continue
+		}
+		if column == "attributes" || column == "resource_attributes" || column == "events" || column == "links" || column == "payload" || column == "body_json" {
+			if text, ok := value.(string); ok {
+				// OTLP nanosecond timestamps and int64 attributes exceed the
+				// exact range of float64. Preserve their original JSON numbers.
+				decoder := json.NewDecoder(strings.NewReader(text))
+				decoder.UseNumber()
+				var decoded any
+				if decoder.Decode(&decoded) == nil {
+					var trailing any
+					if decoder.Decode(&trailing) == io.EOF {
+						row[column] = decoded
 					}
 				}
 			}
 		}
-		rows = append(rows, row.Data)
 	}
-	return rows, nil
 }
 
 // Metrics must use the same metadata resolution, per-series time aggregation,

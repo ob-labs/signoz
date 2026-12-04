@@ -166,6 +166,39 @@ func TestOceanBaseNativeTracePage(t *testing.T) {
 		require.Len(t, outline.Spans, 4)
 	})
 
+	t.Run("compact_outline_above_4096", func(t *testing.T) {
+		const space = "compact-outline"
+		root, child := fixture.pair(space, 1)
+		spans := []tracePageIntegrationSpan{root}
+		for i := 0; i < 4096; i++ {
+			child.spanID = fmt.Sprintf("%016x", i+100)
+			spans = append(spans, child)
+		}
+		fixture.insert(t, spans)
+		store := NewModule(settings, backend, nil, cfg).store
+		params := nativeListParams{
+			From: fixture.start.UnixMilli(), To: fixture.start.Add(time.Minute).UnixMilli(),
+			SpaceID: space, User: "subject", AgentProduct: "Codex", TraceOutline: true,
+			Filters: []nativeFilter{{Field: "resource.attributes.aivision.agent.id", Op: "=", Value: "agent"}},
+		}
+		outline, err := store.getTraceDetail(ctx, fixture.org, root.traceID, params)
+		require.NoError(t, err)
+		require.Equal(t, "outline", outline.View)
+		require.False(t, outline.FullPreviewAvailable)
+		count, err := store.getTraceSpanCount(ctx, fixture.org, root.traceID, params)
+		require.NoError(t, err)
+		require.EqualValues(t, 4097, count.SpanCount)
+		require.Len(t, outline.Spans, 4097)
+		ids := make(map[string]bool, len(outline.Spans))
+		for _, span := range outline.Spans {
+			ids[span["span_id"].(string)] = true
+			require.NotContains(t, span, "payload")
+		}
+		for _, span := range spans {
+			require.True(t, ids[span.spanID], "missing span %s", span.spanID)
+		}
+	})
+
 	for _, count := range []int{211, 1000} {
 		t.Run(fmt.Sprintf("stable_pages_%d", count), func(t *testing.T) {
 			scope := fmt.Sprintf("scale-%d", count)
