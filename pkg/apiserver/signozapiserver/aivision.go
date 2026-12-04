@@ -79,8 +79,11 @@ func (provider *provider) addAIVisionRoutes(router *mux.Router) error {
 			def.RequestContentType = "application/json"
 		}
 		if route.name == "SessionReadModelRecovery" {
+			def.Description = "Streams newline-delimited Trace records followed by a completion record. A stream without a completion record must be discarded."
 			def.Response = new(string)
 			def.ResponseContentType = "application/x-ndjson"
+			def.RawResponse = true
+			def.ErrorStatusCodes = append(def.ErrorStatusCodes, http.StatusRequestEntityTooLarge, http.StatusTooManyRequests)
 		}
 		secured := provider.authzMiddleware.CheckResources(route.serve, authtypes.SigNozAdminRoleName, authtypes.SigNozEditorRoleName, authtypes.SigNozViewerRoleName)
 		if err := router.Handle("/api/v1/ai-vision/"+route.path, handler.New(secured, def, handler.WithResourceDefs(handler.TelemetryResourceDef{

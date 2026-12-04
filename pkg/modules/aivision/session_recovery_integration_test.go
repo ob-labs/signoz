@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"io"
 	"log/slog"
 	"os"
 	"strings"
@@ -27,7 +26,7 @@ func TestOceanBaseSessionRecoveryCandidateScope(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	prefix := "session_recovery_" + strings.ReplaceAll(valuer.GenerateUUID().StringValue(), "-", "")[:12]
 	org := valuer.GenerateUUID().StringValue()
-	require.NoError(t, ingest.AddToRouter(mux.NewRouter(), ingest.Config{DSN: dsn, TablePrefix: prefix, OrgID: org, InternalKey: "isolated-session-test"}, slog.New(slog.NewTextHandler(io.Discard, nil))))
+	require.NoError(t, ingest.AddToRouter(mux.NewRouter(), ingest.Config{DSN: dsn, TablePrefix: prefix, OrgID: org, InternalKey: "isolated-session-test"}, slog.New(slog.DiscardHandler)))
 	t.Cleanup(func() {
 		for _, suffix := range []string{"traces", "logs", "metric_samples", "trace_sources", "trace_projections", "trace_projection_coverage", "projection_maintenance"} {
 			_, err := db.Exec("DROP TABLE IF EXISTS `" + prefix + "_" + suffix + "`")

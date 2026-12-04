@@ -4,13 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"math"
 	"net/http"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/SigNoz/signoz/pkg/errors"
 )
 
 const sessionRecoveryContract = "native-session-recovery-v1"
@@ -33,10 +33,10 @@ func (h *handler) sessionRecoveryParams(r *http.Request) (nativeListParams, erro
 		case "session_id":
 			continue
 		}
-		return nativeListParams{}, fmt.Errorf("unsupported or repeated session recovery parameter: %s", key)
+		return nativeListParams{}, errors.NewInvalidInputf(errors.CodeInvalidInput, "unsupported or repeated session recovery parameter: %s", key)
 	}
 	if q.Get("from") == "" || q.Get("to") == "" {
-		return nativeListParams{}, fmt.Errorf("session recovery requires explicit time bounds")
+		return nativeListParams{}, errors.NewInvalidInputf(errors.CodeInvalidInput, "session recovery requires explicit time bounds")
 	}
 	p, err := h.nativeParams(r)
 	if err != nil {
@@ -46,15 +46,15 @@ func (h *handler) sessionRecoveryParams(r *http.Request) (nativeListParams, erro
 	p.SessionID = ""
 	p.SessionIDs = q["session_id"]
 	if p.To > math.MaxInt64/1_000_000 || len(p.AgentUUID) > 255 {
-		return nativeListParams{}, fmt.Errorf("invalid session recovery bounds or Agent identity")
+		return nativeListParams{}, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid session recovery bounds or Agent identity")
 	}
 	if len(p.SessionIDs) > sessionRecoveryIDLimit {
-		return nativeListParams{}, fmt.Errorf("too many session recovery IDs")
+		return nativeListParams{}, errors.NewInvalidInputf(errors.CodeInvalidInput, "session recovery requires at most %d IDs", sessionRecoveryIDLimit)
 	}
 	seen := make(map[string]bool, len(p.SessionIDs))
 	for _, id := range p.SessionIDs {
 		if id == "" || len(id) > sessionRecoveryIDBytes || !utf8.ValidString(id) || seen[id] {
-			return nativeListParams{}, fmt.Errorf("invalid or duplicate session recovery ID")
+			return nativeListParams{}, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid or duplicate session recovery ID")
 		}
 		seen[id] = true
 	}
@@ -96,7 +96,7 @@ func (h *handler) serveSessionRecovery(ctx context.Context, w http.ResponseWrite
 	controller := http.NewResponseController(w)
 	if deadline, ok := ctx.Deadline(); ok {
 		if err := controller.SetWriteDeadline(deadline); err == nil {
-			defer controller.SetWriteDeadline(time.Time{})
+			defer func() { _ = controller.SetWriteDeadline(time.Time{}) }()
 		} else if !errors.Is(err, http.ErrNotSupported) {
 			h.writeBackendError(w, err)
 			return
@@ -117,7 +117,7 @@ func (h *handler) serveSessionRecovery(ctx context.Context, w http.ResponseWrite
 	}
 	// The consumer discards any stream that ended without a completion record.
 	if !errors.Is(err, context.Canceled) && h.logger != nil {
-		h.logger.Error("AI Vision Session recovery stream interrupted", "error", err)
+		h.logger.ErrorContext(ctx, "AI Vision Session recovery stream interrupted", errors.Attr(err))
 	}
 }
 
@@ -165,7 +165,7 @@ func (s *oceanBaseStore) streamSessionRecovery(ctx context.Context, org string, 
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	sourceBytes := nativeSpanSourceBytesSQL()
 	var traceCount, spanCount, totalBytes, largestSpan int64
@@ -174,7 +174,7 @@ func (s *oceanBaseStore) streamSessionRecovery(ctx context.Context, org string, 
 		return err
 	}
 	if traceCount < 0 || spanCount < traceCount || totalBytes < 0 || largestSpan < 0 {
-		return fmt.Errorf("invalid Session recovery source counts")
+		return errors.NewInternalf(errors.CodeInternal, "invalid Session recovery source counts")
 	}
 	if traceCount > traceWindowTraceLimit || spanCount > traceWindowSpanLimit || totalBytes > traceWindowSourceByteLimit || largestSpan > traceSpanSourceByteLimit {
 		return errTraceWindowResourceBudget
@@ -200,7 +200,7 @@ func (s *oceanBaseStore) streamSessionRecovery(ctx context.Context, org string, 
 		id, _ := row["trace_id"].(string)
 		sid, _ := row["span_id"].(string)
 		if id == "" || sid == "" || id < lastID || readSpans == spanCount {
-			return fmt.Errorf("invalid Session recovery Trace or Span identity")
+			return errors.NewInternalf(errors.CodeInternal, "invalid Session recovery Trace or Span identity")
 		}
 		if id != lastID {
 			if err := finishTrace(); err != nil {
@@ -209,7 +209,7 @@ func (s *oceanBaseStore) streamSessionRecovery(ctx context.Context, org string, 
 			lastID = id
 			readTraces++
 			if readTraces > traceCount {
-				return fmt.Errorf("invalid Session recovery Trace count")
+				return errors.NewInternalf(errors.CodeInternal, "invalid Session recovery Trace count")
 			}
 			clear(spanIDs)
 			encodedID, err := json.Marshal(id)
@@ -221,7 +221,7 @@ func (s *oceanBaseStore) streamSessionRecovery(ctx context.Context, org string, 
 			frame.WriteString(`,"spans":[`)
 		}
 		if _, exists := spanIDs[sid]; exists {
-			return fmt.Errorf("duplicate Session recovery Span")
+			return errors.NewInternalf(errors.CodeInternal, "duplicate Session recovery Span")
 		}
 		if err := decodeWindowSpan(row); err != nil {
 			return err
@@ -248,7 +248,7 @@ func (s *oceanBaseStore) streamSessionRecovery(ctx context.Context, org string, 
 		return err
 	}
 	if readTraces != traceCount || readSpans != spanCount {
-		return fmt.Errorf("incomplete Session recovery window")
+		return errors.NewInternalf(errors.CodeInternal, "incomplete Session recovery window")
 	}
 	if err := finishTrace(); err != nil {
 		return err
