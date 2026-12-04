@@ -515,11 +515,23 @@ func derefValue(v any) any {
 }
 
 func readAsRaw(rows telemetrystore.Rows, queryName string) (*qbtypes.RawData, error) {
+	var outRows []*qbtypes.RawRow
+	err := WalkRawRows(rows, func(row *qbtypes.RawRow) error {
+		outRows = append(outRows, row)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &qbtypes.RawData{QueryName: queryName, Rows: outRows}, nil
+}
+
+// WalkRawRows decodes typed rows one at a time. A consumer can stop the
+// scan as soon as its projected response exhausts its budget.
+func WalkRawRows(rows telemetrystore.Rows, visit func(*qbtypes.RawRow) error) error {
 	colNames := rows.Columns()
 	colTypes := rows.ColumnTypes()
 	colCnt := len(colNames)
-
-	var outRows []*qbtypes.RawRow
 
 	for rows.Next() {
 		// fresh copy of the scan slice (otherwise the driver reuses pointers)
@@ -529,7 +541,7 @@ func readAsRaw(rows telemetrystore.Rows, queryName string) (*qbtypes.RawData, er
 		}
 
 		if err := rows.Scan(scan...); err != nil {
-			return nil, err
+			return err
 		}
 
 		rr := qbtypes.RawRow{
@@ -558,16 +570,11 @@ func readAsRaw(rows telemetrystore.Rows, queryName string) (*qbtypes.RawData, er
 
 			rr.Data[name] = val
 		}
-		outRows = append(outRows, &rr)
+		if err := visit(&rr); err != nil {
+			return err
+		}
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	return &qbtypes.RawData{
-		QueryName: queryName,
-		Rows:      outRows,
-	}, nil
+	return rows.Err()
 }
 
 // flattenJSONPaths flattens a decoded JSON document into dotted keys, overwriting existing keys in out.

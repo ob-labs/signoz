@@ -13,6 +13,7 @@ import (
 
 	"github.com/SigNoz/signoz/pkg/errors"
 	"github.com/SigNoz/signoz/pkg/http/render"
+	"github.com/SigNoz/signoz/pkg/ingest"
 	"github.com/SigNoz/signoz/pkg/types/authtypes"
 	"github.com/SigNoz/signoz/pkg/valuer"
 )
@@ -209,6 +210,13 @@ func (h *handler) SpanBatch(response http.ResponseWriter, request *http.Request)
 	}
 	params.TraceID = strings.TrimSpace(payload.TraceID)
 	params.SpanIDs = uniqueNativeIDs(payload.SpanIDs)
+	for _, filter := range payload.Filters {
+		if nativeFilterDimension(filter.Field) == "" {
+			writeAPIError(response, http.StatusBadRequest, "bad_data", "unsupported span filter field")
+			return
+		}
+	}
+	params.Filters = payload.Filters
 	if params.TraceID == "" {
 		writeAPIError(response, http.StatusBadRequest, "bad_data", "trace_id must not be empty")
 		return
@@ -259,18 +267,44 @@ func (h *handler) TraceDetail(response http.ResponseWriter, request *http.Reques
 		writeAPIError(response, http.StatusBadRequest, "bad_data", err.Error())
 		return
 	}
+	params.TraceOutline = request.URL.Query().Get("view") == "outline"
+	params.TracePreview = request.URL.Query().Get("view") == "preview"
 	if !acquireTraceQuery(response) {
 		return
 	}
 	defer releaseTraceQuery()
 	ctx, cancel := context.WithTimeout(request.Context(), h.cfg.QueryTimeout)
 	defer cancel()
+	if request.URL.Query().Get("view") == "count" {
+		result, err := h.backend.getTraceSpanCount(ctx, orgID, traceID, params)
+		if err != nil {
+			h.writeBackendError(response, err)
+			return
+		}
+		writeJSON(response, http.StatusOK, result)
+		return
+	}
 	result, err := h.backend.getTraceDetail(ctx, orgID, traceID, params)
 	if err != nil {
 		h.writeBackendError(response, err)
 		return
 	}
+	if params.TraceOutline {
+		writeJSON(response, http.StatusOK, result)
+		return
+	}
 	if request.URL.Query().Get("media_view") != "1" {
+		if params.TracePreview {
+			// The preview budget covers the stored trace, not separately stored
+			// originals. Keep those blobs on the explicit raw detail path.
+			for _, span := range result.Spans {
+				attrs, _ := span["attributes"].(map[string]any)
+				if originals, _ := attrs[ingest.MediaOriginalsAttribute].(map[string]any); len(originals) != 0 {
+					h.writeBackendError(response, errTraceWindowPayloadBudget)
+					return
+				}
+			}
+		}
 		if err := h.backend.restoreTraceMedia(ctx, orgID, result.Spans); err != nil {
 			h.writeBackendError(response, err)
 			return
