@@ -113,6 +113,49 @@ func StoreTraceMedia(ctx context.Context, db *sql.DB, prefix, org, space, agent,
 	}
 	defer func() { _ = tx.Rollback() }()
 	scope := mediaScope{org, space, agent, trace, span, direction}
+	deletionScope := deletionAgent{org, space, agent}
+	if !tablePrefixPattern.MatchString(prefix) || !deletionScope.valid() || !acceptsTraceDeletionID(trace) {
+		return nil, errTraceDeletionInvalid
+	}
+	deletion := newTraceDeletionStore(db, prefix, "")
+	gate, err := deletion.lockGate(ctx, tx, deletionScope)
+	if err != nil {
+		return nil, err
+	}
+	if gate != "" {
+		return nil, errTraceDeletionBusy
+	}
+	key := traceSourceKey{org, space, trace}
+	ownership, err := deletion.lockTrace(ctx, tx, key)
+	if err != nil {
+		return nil, err
+	}
+	marked, err := deletion.marked(ctx, tx, key, agent)
+	if err != nil {
+		return nil, err
+	}
+	if !marked {
+		marked, err = deletion.hasEvidenceMediaMarker(ctx, tx, scope)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if marked {
+		return nil, errDeletedTraceReplay
+	}
+	if ownership.SourceID == "" {
+		ownership, err = deletion.newObservedSource(ctx, tx, key)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if ownership.Epoch != deletion.epoch || deletion.epoch == "" {
+		ownership.Incomplete = true
+	}
+	ownership.observe(agent, false)
+	if err = deletion.saveOwnership(ctx, tx, key, ownership); err != nil {
+		return nil, err
+	}
 	id, err := persistTraceMedia(ctx, tx, prefix, scope, traceMedia{mime, hex.EncodeToString(hash[:]), content})
 	if err != nil {
 		return nil, err

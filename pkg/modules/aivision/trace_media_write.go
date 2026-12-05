@@ -70,7 +70,15 @@ func (h *handler) TraceMediaWrite(w http.ResponseWriter, r *http.Request) {
 	}
 	ref, err := ingest.StoreTraceMedia(ctx, h.backend.db, h.cfg.TablePrefix, org, space, agent, trace, span, direction, header.Header.Get("Content-Type"), content)
 	if err != nil {
-		writeAPIError(w, 400, "bad_data", err.Error())
+		switch {
+		case ingest.IsTraceDeletionBusy(err) || ingest.IsRetryableStorageLock(err):
+			w.Header().Set("Retry-After", "1")
+			writeTraceCapacityError(w, http.StatusServiceUnavailable, "Trace media storage is busy; retry shortly")
+		case ingest.IsDeletedTraceReplay(err):
+			http.NotFound(w, r)
+		default:
+			writeAPIError(w, 400, "bad_data", err.Error())
+		}
 		return
 	}
 	writeJSON(w, 201, ref)

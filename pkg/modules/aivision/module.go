@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"os"
 	"strings"
 	"time"
 
@@ -43,6 +44,7 @@ type Module struct {
 type oceanBaseStore struct {
 	db                         *sql.DB
 	sessionTokenGeneratedReady bool
+	traceDeletionEnabled       bool
 	telemetryStore             telemetrystore.TelemetryStore
 	querier                    querier.Querier
 	cfg                        config
@@ -55,7 +57,7 @@ func NewModule(settings factory.ProviderSettings, store telemetrystore.Telemetry
 	}
 	return &Module{
 		logger: settings.Logger,
-		store: &oceanBaseStore{db: db, telemetryStore: store, querier: q, cfg: config{
+		store: &oceanBaseStore{db: db, telemetryStore: store, querier: q, traceDeletionEnabled: strings.TrimSpace(os.Getenv("AIVISION_TRACE_DELETION_EPOCH")) != "", cfg: config{
 			Enabled: cfg.Provider == "oceanbase", TablePrefix: cfg.OceanBase.TablePrefix,
 			MaxLimit: cfg.OceanBase.MaxResultRows, MaxQueryRange: cfg.OceanBase.MaxQueryRange,
 			QueryTimeout: cfg.OceanBase.QueryTimeout,

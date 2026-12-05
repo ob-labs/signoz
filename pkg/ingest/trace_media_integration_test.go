@@ -33,13 +33,16 @@ func TestOceanBaseTraceMediaTransactionAndBoundary(t *testing.T) {
 	defer cancel()
 	prefix := fmt.Sprintf("media_%x", time.Now().UnixNano())
 	defer func() {
-		for _, suffix := range []string{"trace_media", "trace_media_original", "trace_media_quota", "traces", "logs", "metric_samples"} {
+		for _, suffix := range []string{"trace_media", "trace_media_original", "trace_media_quota", "traces", "logs", "metric_samples", agentDeletionTable, writerDeletionTable, commandDeletionTable, markerDeletionTable, ownershipDeletionTable, evidenceDeletionTable} {
 			if _, err := db.Exec("DROP TABLE IF EXISTS " + tableName(prefix, suffix)); err != nil {
 				t.Error(err)
 			}
 		}
 	}()
 	if err := ensureSchema(ctx, db, prefix); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureTraceDeletionSchema(ctx, db, prefix); err != nil {
 		t.Fatal(err)
 	}
 	scope := mediaScope{"org", "trusted-space", "agent", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb", "output"}

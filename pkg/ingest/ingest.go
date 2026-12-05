@@ -16,6 +16,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -72,12 +73,14 @@ var tablePrefixPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,31}$`)
 const internalKeyHeader = "X-Signoz-Ingest-Key"
 
 type endpoint struct {
-	cfg          Config
-	db           *sql.DB
-	tracesTable  string
-	logsTable    string
-	metricsTable string
-	logger       *slog.Logger
+	cfg              Config
+	db               *sql.DB
+	traceDeletion    *traceDeletionStore
+	traceDeletionKey string
+	tracesTable      string
+	logsTable        string
+	metricsTable     string
+	logger           *slog.Logger
 }
 
 // AddToRouter registers the OTLP ingest routes (/v1/traces, /v1/logs,
@@ -119,6 +122,10 @@ func AddToRouter(router *mux.Router, cfg Config, logger *slog.Logger) error {
 		_ = db.Close()
 		return err
 	}
+	if err := ensureTraceDeletionSchema(context.Background(), db, cfg.TablePrefix); err != nil {
+		_ = db.Close()
+		return err
+	}
 	if err := InitializeTracePageDimensions(context.Background(), db, cfg.TablePrefix); err != nil {
 		logger.Warn("trace page metadata unavailable; ingestion retained", "error", err)
 	}
@@ -130,18 +137,24 @@ func AddToRouter(router *mux.Router, cfg Config, logger *slog.Logger) error {
 		logger.Warn("projection summaries unavailable; ingestion retained", "error", err)
 	}
 	initCancel()
+	traceDeletion := newTraceDeletionStore(db, cfg.TablePrefix, cfg.OrgID)
 	ep := &endpoint{
-		cfg:          cfg,
-		db:           db,
-		tracesTable:  spansTable(cfg.TablePrefix),
-		logsTable:    logsTable(cfg.TablePrefix),
-		metricsTable: metricsTable(cfg.TablePrefix),
-		logger:       logger,
+		cfg:              cfg,
+		db:               db,
+		traceDeletion:    &traceDeletion,
+		traceDeletionKey: os.Getenv("SIGNOZ_TRACE_DELETION_KEY"),
+		tracesTable:      spansTable(cfg.TablePrefix),
+		logsTable:        logsTable(cfg.TablePrefix),
+		metricsTable:     metricsTable(cfg.TablePrefix),
+		logger:           logger,
 	}
 	go ep.maintainTraceMedia()
 	router.HandleFunc("/v1/traces", ep.handleTraces).Methods(http.MethodPost)
 	router.HandleFunc("/v1/logs", ep.handleLogs).Methods(http.MethodPost)
 	router.HandleFunc("/v1/metrics", ep.handleMetrics).Methods(http.MethodPost)
+	for _, action := range []string{"begin", "commit", "finish", "cancel", "state", "admit", "release", "gate", "resolve"} {
+		router.HandleFunc("/v1/trace-deletions/"+action, ep.handleTraceDeletion(action)).Methods(http.MethodPost)
+	}
 	logger.Info("otlp ingest endpoint registered",
 		slog.String("routes", "/v1/traces,/v1/logs,/v1/metrics"),
 		slog.String("table_prefix", cfg.TablePrefix))
@@ -333,6 +346,15 @@ func (ep *endpoint) insertRows(ctx context.Context, table, columns, upsert strin
 			}
 		}
 	}
+	if ep.traceDeletion != nil && (table == ep.tracesTable || table == ep.logsTable) {
+		rows, err = ep.traceDeletion.prepareWrites(ctx, tx, rows, table == ep.tracesTable, ep.cfg.OrgID)
+		if err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			return nil
+		}
+	}
 	if tracking {
 		for _, key := range traceSourceKeys(rows) {
 			if err := LockTraceSource(ctx, tx, ep.cfg.TablePrefix, key.OrgID, key.SpaceID, key.TraceID); err != nil {
@@ -359,6 +381,11 @@ func (ep *endpoint) insertRows(ctx context.Context, table, columns, upsert strin
 	if tracking {
 		if err := ep.dirtyTraceSources(ctx, tx, rows); err != nil {
 			return err
+		}
+		if ep.traceDeletion != nil {
+			if err := ep.traceDeletion.applyRevisionFloors(ctx, tx, rows); err != nil {
+				return err
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
