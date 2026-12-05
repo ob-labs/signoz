@@ -37,6 +37,7 @@ func (provider *provider) addAIVisionRoutes(router *mux.Router) error {
 		{"traces/read-model/operation-page", "GET", "ReadModelOperationPage", h.ReadModel, traces},
 		{"traces/read-model/batch-snapshot", "GET", "ReadModelBatchSnapshot", h.ReadModel, traces},
 		{"traces/read-model/sessions/page", "GET", "SessionReadModelPage", h.ReadModel, traces},
+		{"traces/read-model/sessions/recovery", "GET", "SessionReadModelRecovery", h.ReadModel, traces},
 		{"traces/read-model/snapshot", "GET", "ReadModelSnapshot", h.ReadModel, traces},
 		{"traces/read-model/source-page", "GET", "ReadModelSourcePage", h.ReadModel, traces},
 		{"traces/read-model/dirty", "GET", "ReadModelDirty", h.ReadModel, traces},
@@ -76,6 +77,13 @@ func (provider *provider) addAIVisionRoutes(router *mux.Router) error {
 		if route.method == http.MethodPost {
 			def.Request = new(map[string]any)
 			def.RequestContentType = "application/json"
+		}
+		if route.name == "SessionReadModelRecovery" {
+			def.Description = "Streams newline-delimited Trace records followed by a completion record. A stream without a completion record must be discarded."
+			def.Response = new(string)
+			def.ResponseContentType = "application/x-ndjson"
+			def.RawResponse = true
+			def.ErrorStatusCodes = append(def.ErrorStatusCodes, http.StatusRequestEntityTooLarge, http.StatusTooManyRequests)
 		}
 		secured := provider.authzMiddleware.CheckResources(route.serve, authtypes.SigNozAdminRoleName, authtypes.SigNozEditorRoleName, authtypes.SigNozViewerRoleName)
 		if err := router.Handle("/api/v1/ai-vision/"+route.path, handler.New(secured, def, handler.WithResourceDefs(handler.TelemetryResourceDef{

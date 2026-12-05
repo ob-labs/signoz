@@ -33,3 +33,16 @@ func TestSourcePageIsRegisteredBehindMainAPIAuthorization(t *testing.T) {
 	router.ServeHTTP(capabilities, httptest.NewRequest(http.MethodGet, "/api/v1/ai-vision/traces/read-model/capabilities", nil))
 	require.Equal(t, http.StatusUnauthorized, capabilities.Code)
 }
+
+func TestSessionRecoveryIsRegisteredBehindMainAPIAuthorization(t *testing.T) {
+	p := &provider{aivisionHandler: &sourcePageRouteHandler{}, authzMiddleware: &middleware.AuthZ{}}
+	router := mux.NewRouter()
+	require.NoError(t, p.addAIVisionRoutes(router))
+	path := "/api/v1/ai-vision/traces/read-model/sessions/recovery?space_id=space&from=100&to=200"
+	get := httptest.NewRecorder()
+	router.ServeHTTP(get, httptest.NewRequest(http.MethodGet, path, nil))
+	require.Equal(t, http.StatusUnauthorized, get.Code)
+	post := httptest.NewRecorder()
+	router.ServeHTTP(post, httptest.NewRequest(http.MethodPost, path, nil))
+	require.Equal(t, http.StatusMethodNotAllowed, post.Code)
+}

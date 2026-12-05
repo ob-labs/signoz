@@ -202,7 +202,7 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch action {
-	case "source-page", "page", "window", "metrics-window", "metrics-aggregate", "operation-page", "batch-snapshot", "sessions/page", "snapshot":
+	case "source-page", "page", "window", "metrics-window", "metrics-aggregate", "operation-page", "batch-snapshot", "sessions/page", "sessions/recovery", "snapshot":
 		if !acquireTraceQuery(w) {
 			return
 		}
@@ -319,6 +319,9 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			result, err = h.backend.sessionReadModelPage(ctx, org, p)
 		}
+	case "sessions/recovery":
+		h.serveSessionRecovery(ctx, w, r, org)
+		return
 	case "publish":
 		var p traceProjection
 		if err = decodeReadModelJSON(r, &p); err == nil {
