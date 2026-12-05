@@ -549,6 +549,10 @@ func nativeTraceWhereExcluding(orgID string, params nativeListParams, excludedDi
 	if err := validateRange(params.From, params.To, 31*24*time.Hour); err != nil {
 		return "", nil, err
 	}
+	return nativeTraceScope(orgID, params, excludedDimension, true)
+}
+
+func nativeTraceScope(orgID string, params nativeListParams, excludedDimension string, bounded bool) (string, []any, error) {
 	if strings.TrimSpace(params.SpaceID) == "" {
 		return "", nil, fmt.Errorf("space_id is required")
 	}
@@ -560,8 +564,12 @@ func nativeTraceWhereExcluding(orgID string, params nativeListParams, excludedDi
 			return "", nil, fmt.Errorf("invalid %s", name)
 		}
 	}
-	where := []string{"org_id = ?", "timestamp >= ?", "timestamp < ?"}
-	args := []any{orgID, params.From * int64(time.Millisecond), params.To * int64(time.Millisecond)}
+	where := []string{"org_id = ?"}
+	args := []any{orgID}
+	if bounded {
+		where = append(where, "timestamp >= ?", "timestamp < ?")
+		args = append(args, params.From*int64(time.Millisecond), params.To*int64(time.Millisecond))
+	}
 	appendEqual := func(column, value string) {
 		if value == "" {
 			return
@@ -956,15 +964,22 @@ func mcpToolPredicateSQL() string {
 func skillSpanPredicateSQL() string {
 	// Extract the argument candidates together instead of reparsing the same
 	// potentially large attribute document for each supported argument key.
-	arguments := `JSON_EXTRACT(attributes, '$."agentic.tool.call.arguments"', '$."gen_ai.tool.call.arguments"', '$."gen_ai.tool.call.input"')`
-	skillName := `JSON_EXTRACT(attributes, '$."gen_ai.skill.name"')`
 	return "(" +
 		traceAttributeTextSQL("agentic.tool.type") + " = 'skill' OR " +
 		"COALESCE(" + traceAttributeTextSQL("agentic.skill.name") + ", '') != '' OR " +
-		"(" + traceAttributeTextSQL("gen_ai.operation.name") + " = 'execute_tool' AND " +
+		"(" + namedSkillLoadSQL() + ") OR " +
+		skillReadCandidateSQL("attributes") + ")"
+}
+
+func skillReadCandidateSQL(column string) string {
+	return `POSITION('SKILL.md' IN JSON_EXTRACT(` + column + `, '$."agentic.tool.call.arguments"', '$."gen_ai.tool.call.arguments"', '$."gen_ai.tool.call.input"')) > 0`
+}
+
+func namedSkillLoadSQL() string {
+	skillName := `JSON_EXTRACT(attributes, '$."gen_ai.skill.name"')`
+	return "BINARY " + traceAttributeTextSQL("gen_ai.operation.name") + " = 'execute_tool' AND BINARY " +
 		traceAttributeTextSQL("gen_ai.tool.name") + " = 'load_skill' AND " +
-		"JSON_TYPE(" + skillName + ") = 'STRING' AND TRIM(JSON_UNQUOTE(" + skillName + ")) != '') OR " +
-		"POSITION('SKILL.md' IN " + arguments + ") > 0)"
+		"JSON_TYPE(" + skillName + ") = 'STRING' AND TRIM(JSON_UNQUOTE(" + skillName + ")) != ''"
 }
 
 func (store *oceanBaseStore) listTraceFacets(ctx context.Context, orgID string, params nativeListParams) (nativeFacets, error) {
@@ -1360,19 +1375,67 @@ func (store *oceanBaseStore) listSkillSpans(ctx context.Context, orgID string, p
 
 	where += " AND (" + skillSpanPredicateSQL() + ")"
 
-	return store.listCandidateSpans(ctx, params, where, args)
+	scope, scopeArgs, err := nativeTraceScope(orgID, params, "", false)
+	if err != nil {
+		return nativeSkillSpansResponse{}, err
+	}
+	owners := `CASE WHEN ` + skillReadCandidateSQL("page.attributes") + ` THEN (
+		SELECT CAST(JSON_ARRAYAGG(JSON_OBJECT(
+			'gen_ai.operation.name', 'execute_tool', 'gen_ai.tool.name', 'load_skill',
+			'gen_ai.skill.name', JSON_EXTRACT(attributes, '$."gen_ai.skill.name"'),
+			'agentic.tool.type', JSON_EXTRACT(attributes, '$."agentic.tool.type"'),
+			'agentic.tool.name', JSON_EXTRACT(attributes, '$."agentic.tool.name"'),
+			'agentic.skill.name', JSON_EXTRACT(attributes, '$."agentic.skill.name"'),
+			'agentic.skill.invocation.source', JSON_EXTRACT(attributes, '$."agentic.skill.invocation.source"')
+		)) AS CHAR CHARACTER SET utf8mb4)
+		FROM ` + store.tracesTable() + ` AS owner WHERE ` + scope + `
+		AND owner.trace_id = page.trace_id AND owner.span_id <> page.span_id
+		AND (` + namedSkillLoadSQL() + `) AND (
+			JSON_CONTAINS(page.links, JSON_OBJECT('trace_id', owner.trace_id, 'span_id', owner.span_id))
+			OR JSON_CONTAINS(owner.links, JSON_OBJECT('trace_id', page.trace_id, 'span_id', page.span_id))
+			OR JSON_CONTAINS(page.links, JSON_OBJECT('traceId', owner.trace_id, 'spanId', owner.span_id))
+			OR JSON_CONTAINS(owner.links, JSON_OBJECT('traceId', page.trace_id, 'spanId', page.span_id))
+		)
+	) END AS linked_skill_loads`
+	response, err := store.candidateSpanPage(ctx, params, where, args, owners, scopeArgs)
+	if err != nil {
+		return nativeSkillSpansResponse{}, err
+	}
+	for _, row := range response.Spans {
+		raw := row["linked_skill_loads"]
+		if raw == nil {
+			delete(row, "linked_skill_loads")
+			continue
+		}
+		var loads []map[string]any
+		if err := json.Unmarshal([]byte(fmt.Sprint(raw)), &loads); err != nil {
+			return nativeSkillSpansResponse{}, fmt.Errorf("invalid linked Skill load evidence: %w", err)
+		}
+		row["linked_skill_loads"] = loads
+	}
+	return response, nil
 }
 
 func (store *oceanBaseStore) listCandidateSpans(ctx context.Context, params nativeListParams, where string, args []any) (nativeSkillSpansResponse, error) {
+	return store.candidateSpanPage(ctx, params, where, args, "", nil)
+}
+
+func (store *oceanBaseStore) candidateSpanPage(ctx context.Context, params nativeListParams, where string, args []any, extra string, extraArgs []any) (nativeSkillSpansResponse, error) {
 	spanOffset := (params.Page - 1) * params.Limit
 	// Count and page share one storage snapshot and evaluate the JSON predicate
 	// once. Only an empty page beyond page one needs a separate count.
-	spanRows, err := store.queryRows(
-		ctx,
-		"SELECT COUNT(*) OVER () AS candidate_total, "+nativeSpanProjection+" FROM "+store.tracesTable()+
-			" WHERE "+where+" ORDER BY timestamp DESC, trace_id DESC, span_id DESC LIMIT ? OFFSET ?",
-		append(args, params.Limit, spanOffset)...,
-	)
+	columns := nativeSpanProjection
+	if extra != "" {
+		columns += ", timestamp AS candidate_timestamp"
+	}
+	pageSQL := "SELECT COUNT(*) OVER () AS candidate_total, " + columns + " FROM " + store.tracesTable() +
+		" WHERE " + where + " ORDER BY timestamp DESC, trace_id DESC, span_id DESC LIMIT ? OFFSET ?"
+	pageArgs := append(append([]any{}, args...), params.Limit, spanOffset)
+	if extra != "" {
+		pageSQL = "SELECT page.*, " + extra + " FROM (" + pageSQL + ") AS page ORDER BY page.candidate_timestamp DESC, page.trace_id DESC, page.span_id DESC"
+		pageArgs = append(extraArgs, pageArgs...)
+	}
+	spanRows, err := store.queryRows(ctx, pageSQL, pageArgs...)
 	if err != nil {
 		return nativeSkillSpansResponse{}, err
 	}
@@ -1391,6 +1454,7 @@ func (store *oceanBaseStore) listCandidateSpans(ctx context.Context, params nati
 	}
 	for _, row := range spanRows {
 		delete(row, "candidate_total")
+		delete(row, "candidate_timestamp")
 		if resource, ok := row["resource_attributes"]; ok {
 			row["resource"] = resource
 		}

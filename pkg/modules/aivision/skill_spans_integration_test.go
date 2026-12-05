@@ -122,6 +122,63 @@ func TestOceanBaseSkillSpans(t *testing.T) {
 		require.ElementsMatch(t, []string{spans[0].spanID, spans[1].spanID, spans[2].spanID}, ids)
 	})
 
+	t.Run("linked_load_ownership_crosses_dates_but_not_scope", func(t *testing.T) {
+		for _, direction := range []string{"read-to-load", "load-to-read"} {
+			t.Run(direction, func(t *testing.T) {
+				load, read := fixture.pair(direction, 41)
+				boundary := fixture.start.Add(time.Minute)
+				read.start, read.end = boundary.UnixNano(), boundary.Add(time.Second).UnixNano()
+				load.attributes = map[string]any{"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "load_skill", "gen_ai.skill.name": "code-review"}
+				read.attributes = map[string]any{"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "read_file", "gen_ai.tool.call.arguments": `{"path":"/skills/code-review/SKILL.md"}`}
+				fixture.insert(t, []tracePageIntegrationSpan{load, read})
+				source, target := read, load
+				if direction == "load-to-read" {
+					source, target = load, read
+				}
+				_, err := db.ExecContext(ctx, "UPDATE "+table+" SET links = ? WHERE org_id = ? AND space_id = ? AND trace_id = ? AND span_id = ?",
+					fmt.Sprintf(`[{"trace_id":%q,"span_id":%q}]`, target.traceID, target.spanID), fixture.org, direction, source.traceID, source.spanID)
+				require.NoError(t, err)
+
+				extra := url.Values{
+					"from":    {strconv.FormatInt(boundary.UnixMilli(), 10)},
+					"to":      {strconv.FormatInt(boundary.Add(time.Minute).UnixMilli(), 10)},
+					"filters": {`[{"field":"resource.attributes.aivision.agent.id","op":"=","value":"agent"}]`},
+				}
+				getRead := func() map[string]any {
+					result := query(t, direction, extra)
+					require.EqualValues(t, 1, result["spanMeta"].(map[string]any)["totalItems"])
+					rows := result["spans"].([]any)
+					require.Len(t, rows, 1)
+					row := rows[0].(map[string]any)
+					require.Equal(t, read.spanID, row["span_id"])
+					return row
+				}
+				owners := getRead()["linked_skill_loads"].([]any)
+				require.Len(t, owners, 1)
+				require.Equal(t, "code-review", owners[0].(map[string]any)["gen_ai.skill.name"])
+				for _, scope := range []struct {
+					org, space, agent string
+				}{
+					{fixture.org, direction, "other-agent"},
+					{fixture.org, "other-space", "agent"},
+					{valuer.GenerateUUID().StringValue(), direction, "agent"},
+				} {
+					moveLoad := func(fromOrg, fromSpace, toOrg, toSpace, agent string) {
+						result, err := db.ExecContext(ctx, "UPDATE "+table+" SET org_id = ?, space_id = ?, resource_attributes = JSON_OBJECT('aivision.agent.id', ?) WHERE org_id = ? AND space_id = ? AND trace_id = ? AND span_id = ?",
+							toOrg, toSpace, agent, fromOrg, fromSpace, load.traceID, load.spanID)
+						require.NoError(t, err)
+						updated, err := result.RowsAffected()
+						require.NoError(t, err)
+						require.EqualValues(t, 1, updated)
+					}
+					moveLoad(fixture.org, direction, scope.org, scope.space, scope.agent)
+					require.NotContains(t, getRead(), "linked_skill_loads")
+					moveLoad(scope.org, scope.space, fixture.org, direction, "agent")
+				}
+			})
+		}
+	})
+
 	t.Run("argument_shapes_match_previous_predicate", func(t *testing.T) {
 		previous := "(" +
 			traceAttributeTextSQL("agentic.tool.type") + " = 'skill' OR " +
