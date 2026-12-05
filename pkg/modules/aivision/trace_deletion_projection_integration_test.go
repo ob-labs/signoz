@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -61,7 +60,7 @@ func TestTraceDeletionRejectsReadableLegacyProjection(t *testing.T) {
 					require.NoError(t, ingest.AddToRouter(router, ingest.Config{
 						DSN: dsn, TablePrefix: prefix, OrgID: org, InternalKey: "projection-guard-ingest",
 						ProjectionMaintenanceDisabled: disabled, ProjectionMaintenanceManaged: disabled,
-					}, slog.New(slog.NewTextHandler(io.Discard, nil))))
+					}, slog.New(slog.DiscardHandler)))
 					identifier := fmt.Sprintf("%032x", 1)
 					if !disabled {
 						store := &oceanBaseStore{db: db, cfg: config{TablePrefix: prefix}}

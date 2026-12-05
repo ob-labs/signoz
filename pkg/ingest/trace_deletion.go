@@ -6,21 +6,21 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"os"
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/SigNoz/signoz/pkg/errors"
 )
 
 var (
-	errTraceDeletionBusy        = errors.New("source_busy")
-	errTraceNotDeletable        = errors.New("trace_not_deletable")
-	errTraceDeletionInvalid     = errors.New("invalid_request")
-	errTraceDeletionAbsent      = errors.New("request_not_found")
-	errTraceDeletionUnavailable = errors.New("unavailable")
-	errDeletedTraceReplay       = errors.New("trace_deleted")
+	errTraceDeletionBusy        = errors.New(errors.TypeAlreadyExists, errors.CodeAlreadyExists, "source_busy")
+	errTraceNotDeletable        = errors.New(errors.TypeForbidden, errors.CodeForbidden, "trace_not_deletable")
+	errTraceDeletionInvalid     = errors.New(errors.TypeInvalidInput, errors.CodeInvalidInput, "invalid_request")
+	errTraceDeletionAbsent      = errors.New(errors.TypeNotFound, errors.CodeNotFound, "request_not_found")
+	errTraceDeletionUnavailable = errors.New(errors.TypeInternal, errors.CodeInternal, "unavailable")
+	errDeletedTraceReplay       = errors.New(errors.TypeNotFound, errors.CodeNotFound, "trace_deleted")
 	traceDeletionID             = regexp.MustCompile("^[0-9a-f]{32}$")
 )
 
@@ -140,7 +140,7 @@ func ensureTraceDeletionSchema(ctx context.Context, db *sql.DB, prefix string) e
 	for _, table := range tables {
 		_, err := db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS "+tableName(prefix, table.name)+" ("+table.columns+")")
 		if err != nil {
-			return fmt.Errorf("create %s: %w", table.name, err)
+			return errors.WrapInternalf(err, errors.CodeInternal, "create %s", table.name)
 		}
 	}
 	return nil
@@ -651,7 +651,7 @@ func (s traceDeletionStore) execute(ctx context.Context, op string, in traceDele
 	if err != nil {
 		return traceDeletionResult{}, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if op == "commit" {
 		if _, _, err = LockProjectionMaintenance(ctx, tx, s.prefix); err != nil {
 			return traceDeletionResult{}, err

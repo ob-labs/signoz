@@ -3,9 +3,10 @@ package ingest
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"slices"
 	"strings"
+
+	"github.com/SigNoz/signoz/pkg/errors"
 )
 
 type traceEvidenceArtifact struct {

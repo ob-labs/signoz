@@ -3,10 +3,12 @@ package ingest
 import (
 	"crypto/subtle"
 	"encoding/json"
-	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"regexp"
+
+	"github.com/SigNoz/signoz/pkg/errors"
 )
 
 var deletionCommandID = regexp.MustCompile("^[A-Za-z0-9_.:-]{1,128}$")
@@ -49,7 +51,7 @@ func (ep *endpoint) handleTraceDeletion(op string) http.HandlerFunc {
 		if err != nil {
 			if !errors.Is(err, errTraceDeletionBusy) && !errors.Is(err, errTraceNotDeletable) && !errors.Is(err, errTraceDeletionAbsent) && !errors.Is(err, errTraceDeletionInvalid) {
 				// Do not log SQL, submitted identifiers, or credentials.
-				ep.logger.Error("trace deletion control failed", "operation", op)
+				ep.logger.ErrorContext(r.Context(), "trace deletion control failed", slog.String("operation", op))
 			}
 			writeTraceDeletionError(w, err)
 			return
@@ -60,7 +62,7 @@ func (ep *endpoint) handleTraceDeletion(op string) http.HandlerFunc {
 
 func validateTraceDeletionInput(op string, input *traceDeletionInput) error {
 	optionalAgent := op == "resolve" && input.Agent == "" && input.Org != "" && len(input.Org) <= 255 && input.Space != "" && len(input.Space) <= 255
-	if !input.deletionAgent.valid() && !optionalAgent {
+	if !input.valid() && !optionalAgent {
 		return errTraceDeletionInvalid
 	}
 	if len(input.ActorKey) > 255 {

@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -62,7 +61,7 @@ func newScopedDeletionFixture(t *testing.T, dsn string, disableProjection bool, 
 		}
 	})
 	router := mux.NewRouter()
-	require.NoError(t, AddToRouter(router, Config{DSN: dsn, TablePrefix: prefix, OrgID: configuredOrg, InternalKey: "fixture-ingest", ProjectionMaintenanceDisabled: disableProjection}, slog.New(slog.NewTextHandler(io.Discard, nil))))
+	require.NoError(t, AddToRouter(router, Config{DSN: dsn, TablePrefix: prefix, OrgID: configuredOrg, InternalKey: "fixture-ingest", ProjectionMaintenanceDisabled: disableProjection}, slog.New(slog.DiscardHandler)))
 	if !disableProjection {
 		require.NoError(t, ResumeProjectionMaintenance(context.Background(), db, prefix))
 	}
@@ -220,7 +219,7 @@ func TestTraceDeletionOceanBaseAndSeekDB(t *testing.T) {
 							require.Greater(t, newRevision, oldRevision)
 							tx, err := f.db.Begin()
 							require.NoError(t, err)
-							defer tx.Rollback()
+							defer func() { require.NoError(t, tx.Rollback()) }()
 							_, _, err = LockProjectionMaintenance(context.Background(), tx, f.prefix)
 							require.NoError(t, err)
 							allowed, err := TraceProjectionWriteAllowed(context.Background(), tx, f.prefix, a.Org, a.Space, a.Agent, disjoint, oldRevision)
@@ -323,7 +322,7 @@ func TestTraceDeletionOceanBaseAndSeekDB(t *testing.T) {
 					})
 					t.Run("legacy upsert cannot establish ownership", func(t *testing.T) {
 						trace := strings.Repeat("5", 32)
-						legacy := &endpoint{cfg: Config{TablePrefix: f.prefix, OrgID: a.Org, InternalKey: "fixture-ingest", MaxBodyBytes: defaultMaxBodyBytes, ProjectionMaintenanceDisabled: projectionOff}, db: f.db, tracesTable: spansTable(f.prefix), logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+						legacy := &endpoint{cfg: Config{TablePrefix: f.prefix, OrgID: a.Org, InternalKey: "fixture-ingest", MaxBodyBytes: defaultMaxBodyBytes, ProjectionMaintenanceDisabled: projectionOff}, db: f.db, tracesTable: spansTable(f.prefix), logger: slog.New(slog.DiscardHandler)}
 						beforeCutover := mux.NewRouter()
 						beforeCutover.HandleFunc("/v1/traces", legacy.handleTraces)
 						old := deletionFixture{f.db, f.prefix, beforeCutover}
@@ -337,7 +336,7 @@ func TestTraceDeletionOceanBaseAndSeekDB(t *testing.T) {
 					t.Run("collating legacy scope cannot acquire ownership", func(t *testing.T) {
 						const trace = "11111000000000000000000000000001"
 						alias := deletionAgent{a.Org, strings.ToLower(a.Space), a.Agent}
-						legacy := &endpoint{cfg: Config{TablePrefix: f.prefix, OrgID: a.Org, InternalKey: "fixture-ingest", MaxBodyBytes: defaultMaxBodyBytes, ProjectionMaintenanceDisabled: projectionOff}, db: f.db, tracesTable: spansTable(f.prefix), logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+						legacy := &endpoint{cfg: Config{TablePrefix: f.prefix, OrgID: a.Org, InternalKey: "fixture-ingest", MaxBodyBytes: defaultMaxBodyBytes, ProjectionMaintenanceDisabled: projectionOff}, db: f.db, tracesTable: spansTable(f.prefix), logger: slog.New(slog.DiscardHandler)}
 						beforeCutover := mux.NewRouter()
 						beforeCutover.HandleFunc("/v1/traces", legacy.handleTraces)
 						old := deletionFixture{f.db, f.prefix, beforeCutover}

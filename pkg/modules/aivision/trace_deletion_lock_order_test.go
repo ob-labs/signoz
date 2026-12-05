@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/SigNoz/signoz/pkg/errors"
 	"github.com/SigNoz/signoz/pkg/types/authtypes"
 	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/require"
@@ -117,7 +117,7 @@ func TestTraceMediaUploadLockFailureIsRetryable(t *testing.T) {
 					WithArgs(supplementTestOrg, "space", "agent").
 					WillReturnRows(sqlmock.NewRows([]string{"gate_request"}).AddRow("deletion-request"))
 			} else {
-				gate.WillReturnError(fmt.Errorf("write gate: %w", &mysql.MySQLError{Number: tc.failCode}))
+				gate.WillReturnError(errors.WrapInternalf(&mysql.MySQLError{Number: tc.failCode}, errors.CodeInternal, "write gate"))
 			}
 			mock.ExpectRollback()
 			var body bytes.Buffer

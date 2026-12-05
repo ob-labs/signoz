@@ -4,10 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/SigNoz/signoz/pkg/errors"
 )
 
 const traceDeletionEvidencePublisher = "aivision.internal.evidence_publisher"
@@ -43,7 +44,7 @@ func parseDeletionEvidence(resource map[string]any, attr any) ([]traceDeletionSo
 		return nil, errTraceDeletionInvalid
 	}
 	for _, ref := range refs {
-		if !ref.deletionAgent.valid() || !acceptsTraceDeletionID(ref.Trace) || !acceptsTraceDeletionID(ref.Source) {
+		if !ref.valid() || !acceptsTraceDeletionID(ref.Trace) || !acceptsTraceDeletionID(ref.Source) {
 			return nil, errTraceDeletionInvalid
 		}
 	}
