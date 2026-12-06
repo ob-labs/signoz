@@ -29,6 +29,7 @@ type OpenAPIDef struct {
 	RequestExamples     []OpenAPIExample
 	Response            any
 	ResponseContentType string
+	RawResponse         bool // Document the response body without the JSON success envelope.
 	SuccessStatusCode   int
 	ErrorStatusCodes    []int
 	Deprecated          bool
