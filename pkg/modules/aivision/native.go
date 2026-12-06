@@ -156,13 +156,16 @@ type outlineFields struct {
 // nulls. When all legacy keys are already shadowed, read normalized attributes
 // directly without rebuilding the row's potentially large input and output.
 const outlineNormalized = "COALESCE(NULLIF(trace_span.attributes, ''), '{}')"
-const outlinePayload = "COALESCE(NULLIF(trace_span.payload, ''), '{}')"
 
 // The native decoder and Django together can unwrap a historical JSON string
 // payload. Ordinary OTLP payloads start with an object and need one parse.
-const outlinePayloadObject = "CASE WHEN LEFT(trace_span.payload, 1) = '{' THEN trace_span.payload " +
-	"WHEN JSON_TYPE(" + outlinePayload + ") = 'STRING' THEN CASE WHEN JSON_VALID(JSON_UNQUOTE(" + outlinePayload +
-	")) THEN JSON_UNQUOTE(" + outlinePayload + ") ELSE '{}' END ELSE " + outlinePayload + " END"
+func nativeSpanPayloadObjectSQL(column string) string {
+	payload := "COALESCE(NULLIF(" + column + ", ''), '{}')"
+	return "CASE WHEN LEFT(" + column + ", 1) = '{' THEN " + column + " " +
+		"WHEN JSON_TYPE(" + payload + ") = 'STRING' THEN CASE WHEN JSON_VALID(JSON_UNQUOTE(" + payload +
+		")) THEN JSON_UNQUOTE(" + payload + ") ELSE '{}' END ELSE " + payload + " END"
+}
+
 const outlineEffectiveAttributes = "CASE WHEN JSON_CONTAINS(COALESCE(JSON_KEYS(" + outlineNormalized +
 	"), JSON_ARRAY()), COALESCE(JSON_KEYS(outline_payload.legacy_attrs), JSON_ARRAY())) = 1 THEN " + outlineNormalized +
 	" WHEN JSON_TYPE(" + outlineNormalized + ") = 'NULL' THEN outline_payload.legacy_attrs" +
@@ -261,7 +264,7 @@ func traceOutlineFields(column, alias string, scalars, environment, pricingScala
 			payloadColumns = append(payloadColumns, fmt.Sprintf(`%s INT EXISTS PATH '$."resource.attributes.%s"'`, field, key))
 			environmentClipped = append(environmentClipped, "outline_payload."+field+" = 1")
 		}
-		join = ", JSON_TABLE(" + outlinePayloadObject + ", '$' COLUMNS (" + strings.Join(payloadColumns, ", ") + ")) AS outline_payload"
+		join = ", JSON_TABLE(" + nativeSpanPayloadObjectSQL("trace_span.payload") + ", '$' COLUMNS (" + strings.Join(payloadColumns, ", ") + ")) AS outline_payload"
 		projection += ", CASE WHEN " + strings.Join(pricingClipped, " OR ") +
 			" THEN 'clipped' ELSE 'complete' END AS outline_pricing_evidence"
 	}

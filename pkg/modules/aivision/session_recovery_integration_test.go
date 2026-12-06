@@ -48,9 +48,17 @@ func TestOceanBaseSessionRecoveryCandidateScope(t *testing.T) {
 	lateChild.start += int64(time.Minute)
 	lateChild.end += int64(time.Minute)
 	lateChild.attributes["session.id"] = " Target "
-	fixture.insert(t, []tracePageIntegrationSpan{root, child, otherRoot, otherChild, upperRoot, upperChild, foreignRoot, foreignChild, lateRoot, lateChild})
+	wrappedRoot, wrappedChild := fixture.pair("scope", 6)
+	fixture.insert(t, []tracePageIntegrationSpan{root, child, otherRoot, otherChild, upperRoot, upperChild, foreignRoot, foreignChild, lateRoot, lateChild, wrappedRoot, wrappedChild})
 	_, err = db.Exec("UPDATE "+store.tracesTable()+" SET payload=? WHERE org_id=? AND space_id=? AND trace_id=? AND span_id=?",
 		`{"attributes":{"gen_ai.conversation.id":" Target ","input.value":"完整正文"}}`, org, "scope", child.traceID, child.spanID)
+	require.NoError(t, err)
+	// Historical writers stored the entire payload as a JSON string.
+	wrappedPayload := `{"attributes":{"langfuse.session.id":"Next"}}`
+	encodedPayload, err := json.Marshal(wrappedPayload)
+	require.NoError(t, err)
+	_, err = db.Exec("UPDATE "+store.tracesTable()+" SET payload=? WHERE org_id=? AND space_id=? AND trace_id=? AND span_id=?",
+		string(encodedPayload), org, "scope", wrappedChild.traceID, wrappedChild.spanID)
 	require.NoError(t, err)
 	var records []map[string]any
 	params := nativeListParams{From: start.UnixMilli(), To: start.Add(time.Minute).UnixMilli(), SpaceID: "scope", User: "subject", AgentProduct: "Codex", AgentUUID: "agent", SessionIDs: []string{" Target ", "Next"}}
@@ -63,12 +71,16 @@ func TestOceanBaseSessionRecoveryCandidateScope(t *testing.T) {
 		return nil
 	})
 	require.NoError(t, err)
-	require.Len(t, records, 3)
+	require.Len(t, records, 4, "the wrapped historical payload must contribute a candidate Trace")
 	require.Equal(t, root.traceID, records[0]["traceId"])
 	require.Len(t, records[0]["spans"], 2, "an alias match must retain the root and all in-window siblings")
 	require.Equal(t, otherRoot.traceID, records[1]["traceId"], "ultimate canonical membership is resolved on the whole Trace by the application")
 	require.Len(t, records[1]["spans"], 2)
-	require.Equal(t, []any{" Target ", "Next"}, records[2]["sessionIds"])
-	require.EqualValues(t, 2, records[2]["traceCount"])
-	require.EqualValues(t, 4, records[2]["spanCount"])
+	require.Equal(t, wrappedRoot.traceID, records[2]["traceId"])
+	wrappedSpans := records[2]["spans"].([]any)
+	require.Len(t, wrappedSpans, 2)
+	require.Equal(t, wrappedPayload, wrappedSpans[1].(map[string]any)["payload"])
+	require.Equal(t, []any{" Target ", "Next"}, records[3]["sessionIds"])
+	require.EqualValues(t, 3, records[3]["traceCount"])
+	require.EqualValues(t, 6, records[3]["spanCount"])
 }

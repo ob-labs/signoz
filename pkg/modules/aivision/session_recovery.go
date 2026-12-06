@@ -131,7 +131,8 @@ func sessionRecoverySelection(table, scope string, scopeArgs []any, ids []string
 	}
 	marks := strings.TrimSuffix(strings.Repeat("BINARY ?,", len(ids)), ",")
 	expressions := []string{"session_id"}
-	for _, column := range []string{"attributes", "JSON_EXTRACT(payload, '$.attributes')"} {
+	legacyAttributes := "JSON_EXTRACT(" + nativeSpanPayloadObjectSQL("payload") + ", '$.attributes')"
+	for _, column := range []string{"attributes", legacyAttributes} {
 		for _, key := range []string{"gen_ai.conversation.id", "langfuse.session.id", "session.id"} {
 			expressions = append(expressions, "JSON_UNQUOTE("+pageJSONKey(column, key)+")")
 		}

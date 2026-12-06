@@ -131,9 +131,10 @@ func TestSessionRecoveryQueryMatchesAliasSupersetWithinOriginalScope(t *testing.
 	selected, values := sessionRecoverySelection("traces", scope, args, []string{"One", "two "})
 	require.Contains(t, selected, scope+" AND BINARY trace_id IN (SELECT BINARY trace_id FROM traces WHERE "+scope+" AND (")
 	require.Contains(t, selected, "BINARY session_id IN (BINARY ?,BINARY ?)")
+	legacyAttributes := "JSON_EXTRACT(" + nativeSpanPayloadObjectSQL("payload") + ", '$.attributes')"
 	for _, key := range []string{"gen_ai.conversation.id", "langfuse.session.id", "session.id"} {
 		require.Contains(t, selected, `BINARY JSON_UNQUOTE(JSON_EXTRACT(attributes, '$."`+key+`"')) IN (BINARY ?,BINARY ?)`)
-		require.Contains(t, selected, `BINARY JSON_UNQUOTE(JSON_EXTRACT(JSON_EXTRACT(payload, '$.attributes'), '$."`+key+`"')) IN (BINARY ?,BINARY ?)`)
+		require.Contains(t, selected, `BINARY JSON_UNQUOTE(JSON_EXTRACT(`+legacyAttributes+`, '$."`+key+`"')) IN (BINARY ?,BINARY ?)`)
 	}
 	require.Equal(t, append(append([]any{}, args...), args...), values[:8])
 	for i := 8; i < len(values); i += 2 {
