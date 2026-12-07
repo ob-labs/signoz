@@ -114,7 +114,7 @@ func (s traceDeletionStore) retainedTraceKeys(ctx context.Context, tx *sql.Tx, k
 	return s.findRetainedTraceKeys(ctx, tx, keys, false)
 }
 
-func (s traceDeletionStore) findRetainedTraceKeys(ctx context.Context, tx *sql.Tx, keys []traceSourceKey, exact bool) (map[traceSourceKey]bool, error) {
+func (s traceDeletionStore) findRetainedTraceKeys(ctx context.Context, tx *sql.Tx, keys []traceSourceKey, exact bool, extraTables ...string) (map[traceSourceKey]bool, error) {
 	result := map[traceSourceKey]bool{}
 	if len(keys) == 0 {
 		return result, nil
@@ -123,6 +123,7 @@ func (s traceDeletionStore) findRetainedTraceKeys(ctx context.Context, tx *sql.T
 	if err != nil {
 		return nil, err
 	}
+	tables = append(tables, extraTables...)
 	for start := 0; start < len(keys); start += traceCoordinationBatchSize {
 		batch := keys[start:min(start+traceCoordinationBatchSize, len(keys))]
 		predicate, args := traceKeysSQL(batch)

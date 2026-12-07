@@ -336,13 +336,30 @@ func (s traceDeletionStore) selectOwned(ctx context.Context, tx *sql.Tx, a delet
 	}
 	// All Trace keys are held before examining any of their current artifact
 	// rows. Ingest uses the same order for multi-Trace writes.
-	var empty, owned, foreign []traceSourceKey
+	optional, err := s.optionalPurgeTables(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	var statistics []string
+	for _, table := range []string{"trace_statistics", "call_statistics"} {
+		if optional[table] {
+			statistics = append(statistics, table)
+		}
+	}
+	retained, err := s.findRetainedTraceKeys(ctx, tx, keys, false, statistics...)
+	if err != nil {
+		return nil, err
+	}
+	var owned, foreign []traceSourceKey
 	for _, key := range keys {
+		if !retained[key] {
+			// Provenance may outlive an orphan attachment or a moved log.
+			// Preserve that history without treating the absent ID as a deletion.
+			continue
+		}
 		owner := ownership[key]
 		switch {
-		case owner.SourceID == "":
-			empty = append(empty, key)
-		case owner.Epoch != s.epoch:
+		case owner.SourceID == "" || owner.Epoch != s.epoch:
 			return nil, errTraceNotDeletable
 		case owner.exclusivelyOwnedBy(a.Agent):
 			owned = append(owned, key)
@@ -352,13 +369,6 @@ func (s traceDeletionStore) selectOwned(ctx context.Context, tx *sql.Tx, a delet
 		default:
 			return nil, errTraceNotDeletable
 		}
-	}
-	retained, err := s.retainedTraceKeys(ctx, tx, empty)
-	if err != nil {
-		return nil, err
-	}
-	if len(retained) > 0 {
-		return nil, errTraceNotDeletable
 	}
 	if err = s.verifyStoredOwners(ctx, tx, owned, []string{a.Agent}); err != nil {
 		return nil, err
@@ -442,14 +452,32 @@ func (s traceDeletionStore) resolve(ctx context.Context, tx *sql.Tx, input trace
 	return result, nil
 }
 
-func (s traceDeletionStore) purge(ctx context.Context, tx *sql.Tx, sources []traceDeletionSource, artifacts []traceEvidenceArtifact) error {
-	optional := map[string]bool{}
-	for _, name := range []string{"trace_sources", "trace_projections", "trace_statistics", "call_statistics"} {
-		var exists bool
-		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?)", s.prefix+"_"+name).Scan(&exists); err != nil {
-			return err
+func (s traceDeletionStore) optionalPurgeTables(ctx context.Context, tx *sql.Tx) (map[string]bool, error) {
+	names := []string{"trace_sources", "trace_projections", "trace_statistics", "call_statistics"}
+	args := make([]any, 0, len(names))
+	for _, name := range names {
+		args = append(args, s.prefix+"_"+name)
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (?,?,?,?)", args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	optional := make(map[string]bool, len(names))
+	for rows.Next() {
+		var name string
+		if err = rows.Scan(&name); err != nil {
+			return nil, err
 		}
-		optional[name] = exists
+		optional[strings.TrimPrefix(name, s.prefix+"_")] = true
+	}
+	return optional, rows.Err()
+}
+
+func (s traceDeletionStore) purge(ctx context.Context, tx *sql.Tx, sources []traceDeletionSource, artifacts []traceEvidenceArtifact) error {
+	optional, err := s.optionalPurgeTables(ctx, tx)
+	if err != nil {
+		return err
 	}
 	if err := s.purgeEvidence(ctx, tx, artifacts, sources, optional); err != nil {
 		return err
@@ -647,7 +675,13 @@ func (s traceDeletionStore) transition(ctx context.Context, tx *sql.Tx, op strin
 }
 
 func (s traceDeletionStore) execute(ctx context.Context, op string, in traceDeletionInput) (traceDeletionResult, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	var options *sql.TxOptions
+	if op == "begin" || op == "commit" {
+		// Retention classification must see writers that committed before
+		// the Trace locks were acquired, even after an earlier gate read.
+		options = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	}
+	tx, err := s.db.BeginTx(ctx, options)
 	if err != nil {
 		return traceDeletionResult{}, err
 	}

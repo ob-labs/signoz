@@ -320,6 +320,90 @@ func TestTraceDeletionOceanBaseAndSeekDB(t *testing.T) {
 						f.command(t, "finish", request, 200)
 						require.Zero(t, f.count(t, "trace_media", mediaOnly))
 					})
+					t.Run("provenance without retained data is a no-op", func(t *testing.T) {
+						t.Run("expired orphan attachment", func(t *testing.T) {
+							trace := "21000000000000000000000000000001"
+							owned := "21000000000000000000000000000002"
+							_, err := StoreTraceMedia(context.Background(), f.db, f.prefix, a.Org, a.Space, a.Agent, trace, strings.Repeat("1", 16), "input", "application/pdf", []byte("%PDF-orphan"))
+							require.NoError(t, err)
+							require.Equal(t, 200, f.sendTraces(a, owned, 1, nil).Code)
+							request := traceDeletionInput{deletionAgent: a, RequestID: "retained-orphan", ActorKey: "fixture-key", TraceIDs: []string{trace, owned}}
+							f.command(t, "begin", request, 409)
+							require.Equal(t, 1, f.count(t, "traces", owned))
+
+							mediaTable := tableName(f.prefix, "trace_media")
+							_, err = f.db.Exec("UPDATE "+mediaTable+" SET created_at=? WHERE trace_id=?", time.Now().Add(-31*24*time.Hour), trace)
+							require.NoError(t, err)
+							_, err = f.db.Exec("DELETE FROM "+mediaTable+" WHERE created_at < ? LIMIT 256", time.Now().Add(-30*24*time.Hour))
+							require.NoError(t, err)
+							require.Zero(t, f.count(t, "trace_media", trace))
+							require.Equal(t, 1, f.count(t, ownershipDeletionTable, trace))
+
+							request.RequestID = "expired-orphan"
+							sources := f.command(t, "begin", request, 200).Sources
+							require.Len(t, sources, 1)
+							require.Equal(t, owned, sources[0].Trace)
+							f.command(t, "commit", request, 200)
+							f.command(t, "finish", request, 200)
+							require.Zero(t, f.count(t, markerDeletionTable, trace))
+							require.Equal(t, 1, f.count(t, markerDeletionTable, owned))
+							require.Zero(t, f.count(t, "traces", owned))
+							require.Equal(t, 200, f.sendTraces(a, trace, 1, nil).Code)
+							require.Equal(t, 1, f.count(t, "traces", trace))
+						})
+						t.Run("reassigned final log", func(t *testing.T) {
+							trace := "21000000000000000000000000000003"
+							owned := "21000000000000000000000000000004"
+							destination := "21000000000000000000000000000005"
+							require.Equal(t, 200, f.sendLog(a, trace, "reassigned-final-log").Code)
+							require.Equal(t, 200, f.sendTraces(a, owned, 1, nil).Code)
+							request := traceDeletionInput{deletionAgent: a, RequestID: "retained-log", ActorKey: "fixture-key", TraceIDs: []string{trace, owned}}
+							f.command(t, "begin", request, 409)
+							require.Equal(t, 1, f.count(t, "traces", owned))
+
+							require.Equal(t, 200, f.sendLog(b, destination, "reassigned-final-log").Code)
+							require.Zero(t, f.count(t, "logs", trace))
+							require.Equal(t, 1, f.count(t, ownershipDeletionTable, trace))
+
+							request.RequestID = "reassigned-final-log"
+							sources := f.command(t, "begin", request, 200).Sources
+							require.Len(t, sources, 1)
+							require.Equal(t, owned, sources[0].Trace)
+							f.command(t, "commit", request, 200)
+							f.command(t, "finish", request, 200)
+							require.Zero(t, f.count(t, markerDeletionTable, trace))
+							require.Equal(t, 1, f.count(t, markerDeletionTable, owned))
+							require.Zero(t, f.count(t, "traces", owned))
+							require.Equal(t, 1, f.count(t, "logs", destination))
+						})
+					})
+					t.Run("typed statistics surviving raw expiry are retained", func(t *testing.T) {
+						trace := "21000000000000000000000000000006"
+						var version string
+						require.NoError(t, f.db.QueryRow("SELECT VERSION()").Scan(&version))
+						statements, err := TraceStatisticsDDLForVersion(f.prefix, version)
+						require.NoError(t, err)
+						for _, statement := range statements {
+							_, err = f.db.Exec(statement)
+							require.NoError(t, err)
+						}
+						require.Equal(t, 200, f.sendTraces(a, trace, 1, nil).Code)
+						_, err = f.db.Exec("DELETE FROM "+tableName(f.prefix, "traces")+" WHERE org_id=? AND space_id=? AND trace_id=?", a.Org, a.Space, trace)
+						require.NoError(t, err)
+						if !projectionOff {
+							require.Zero(t, f.count(t, "trace_projections", trace))
+						}
+						_, err = f.db.Exec("INSERT INTO "+tableName(f.prefix, "trace_statistics")+
+							" (org_id,space_id,trace_id,source_revision,projection_context,receipt,eligible,span_count,generation_count,tool_count,error_count) VALUES (?,?,?,1,'fixture','fixture',TRUE,1,0,0,0)", a.Org, a.Space, trace)
+						require.NoError(t, err)
+						require.Zero(t, f.count(t, "traces", trace))
+						request := traceDeletionInput{deletionAgent: a, RequestID: "statistics-only", ActorKey: "fixture-key", TraceIDs: []string{trace}}
+						require.Len(t, f.command(t, "begin", request, 200).Sources, 1)
+						f.command(t, "commit", request, 200)
+						f.command(t, "finish", request, 200)
+						require.Zero(t, f.count(t, "trace_statistics", trace))
+						require.Equal(t, 1, f.count(t, markerDeletionTable, trace))
+					})
 					t.Run("legacy upsert cannot establish ownership", func(t *testing.T) {
 						trace := strings.Repeat("5", 32)
 						legacy := &endpoint{cfg: Config{TablePrefix: f.prefix, OrgID: a.Org, InternalKey: "fixture-ingest", MaxBodyBytes: defaultMaxBodyBytes, ProjectionMaintenanceDisabled: projectionOff}, db: f.db, tracesTable: spansTable(f.prefix), logger: slog.New(slog.DiscardHandler)}
