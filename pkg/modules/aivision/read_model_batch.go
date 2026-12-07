@@ -74,6 +74,19 @@ func (s *oceanBaseStore) publishTraceChunk(ctx context.Context, org string, item
 	if err != nil {
 		return nil, err
 	}
+	if enabled && s.traceDeletionEnabled {
+		targets := make([]ingest.TraceProjectionTarget, 0, len(items))
+		for _, p := range items {
+			if p.MaintenanceGeneration == generation {
+				targets = append(targets, ingest.TraceProjectionTarget{
+					SpaceID: p.SpaceID, AgentID: p.AgentUUID, TraceID: p.TraceID,
+				})
+			}
+		}
+		if err := ingest.LockTraceProjectionBatch(ctx, tx, s.cfg.TablePrefix, org, targets); err != nil {
+			return nil, err
+		}
+	}
 	// Capability belongs to this transaction, not to a process-wide cache. A
 	// batch backfill inspects optional metadata once for at most 25 Traces.
 	statisticsCapability := []bool{}

@@ -704,6 +704,15 @@ func (s *oceanBaseStore) publishTraceProjectionInTx(ctx context.Context, tx *sql
 	if p.MaintenanceGeneration != generation {
 		return readModelUnsupported("maintenance_generation_changed"), nil
 	}
+	if s.traceDeletionEnabled {
+		allowed, err := ingest.TraceProjectionWriteAllowed(ctx, tx, s.cfg.TablePrefix, org, p.SpaceID, p.AgentUUID, p.TraceID, p.SourceRevision)
+		if err != nil {
+			return nil, err
+		}
+		if !allowed {
+			return readModelUnsupported("trace_deletion_fence_changed"), nil
+		}
+	}
 	var revision int64
 	var sourceUser, sourceProduct string
 	var scopeValid bool
@@ -894,6 +903,15 @@ func (s *oceanBaseStore) backfillTraceSourceChunk(ctx context.Context, org, spac
 			query := "INSERT INTO " + s.readModelTable("trace_sources") + " (org_id,space_id,trace_id,source_revision,min_timestamp,max_timestamp,user_id,agent_product,scope_valid,dirty) VALUES " + strings.Join(placeholders, ",") + " ON DUPLICATE KEY UPDATE source_revision=source_revision+1,dirty=TRUE,min_timestamp=VALUES(min_timestamp),max_timestamp=VALUES(max_timestamp),user_id=VALUES(user_id),agent_product=VALUES(agent_product),scope_valid=VALUES(scope_valid)"
 			if _, err := tx.ExecContext(ctx, query, values...); err != nil {
 				return progress, "", err
+			}
+			if s.traceDeletionEnabled {
+				traceIDs := make([]string, 0, len(rows))
+				for _, row := range rows {
+					traceIDs = append(traceIDs, fmt.Sprint(row["trace_id"]))
+				}
+				if err := ingest.RepairTraceProjectionRevisionFloors(ctx, tx, s.cfg.TablePrefix, org, space, traceIDs); err != nil {
+					return progress, "", err
+				}
 			}
 			progress.after, progress.enrolled = after, len(rows)
 		}
