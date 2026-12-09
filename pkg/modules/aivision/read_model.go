@@ -400,7 +400,7 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 		}
 	case "page":
 		allowed := map[string]bool{}
-		for _, key := range []string{"from", "to", "space_id", "agent_uuid", "agent_product", "user", "page", "limit", "orderBy", "order_by", "filters", "keyword", "searchType", "search_type", "input_keyword", "tags", "env", "scene", "username", "trace_id", "projection_context", "metadata_only", "token_nulls_last"} {
+		for _, key := range []string{"from", "to", "space_id", "agent_uuid", "agent_product", "user", "page", "limit", "orderBy", "order_by", "filters", "keyword", "searchType", "search_type", "input_keyword", "tags", "env", "scene", "username", "trace_id", "projection_context", "metadata_only", "token_nulls_last", "purpose"} {
 			allowed[key] = true
 		}
 		for key := range r.URL.Query() {
@@ -429,6 +429,7 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 			}
 			p.ProjectionContext = q.Get("projection_context")
 			p.AgentUUID = q.Get("agent_uuid")
+			p.Purpose = q.Get("purpose")
 			p.TraceID = q.Get("trace_id")
 			p.Keyword = q.Get("keyword")
 			p.InputKeyword = q.Get("input_keyword")
@@ -927,6 +928,9 @@ func (s *oceanBaseStore) backfillTraceSourceChunk(ctx context.Context, org, spac
 }
 
 func readModelWhere(org string, p nativeListParams) (string, []any, error) {
+	if p.Purpose != "" && p.Purpose != agentTraceListPurpose {
+		return "", nil, tracePageUnsupported{"unsupported_purpose:" + p.Purpose}
+	}
 	if !projectionContextPattern.MatchString(p.ProjectionContext) {
 		return "", nil, tracePageUnsupported{"projection_context_required"}
 	}
@@ -1130,6 +1134,68 @@ func readModelWindowParams(p nativeListParams) (nativeListParams, bool) {
 	return p, filtered
 }
 
+// The caller has verified source coverage and time boundaries in this same
+// transaction. Restrict marker inspection to plausible raw spans, then prove
+// each candidate's full physical span count using its primary-key prefix.
+// Reuse the result across the indexed page, total and facet queries.
+func (s *oceanBaseStore) readModelDiagnosisOutputIDs(ctx context.Context, tx *sql.Tx, org string, p nativeListParams) ([]any, error) {
+	scope, args, err := traceWindowScope(org, p, "t.")
+	if err != nil {
+		return nil, tracePageUnsupported{"diagnosis_output_window_unsupported"}
+	}
+	candidates := " FROM " + s.tracesTable() + " t JOIN " + s.readModelTable("trace_projections") +
+		" p ON p.org_id=t.org_id AND p.space_id=t.space_id AND p.trace_id=t.trace_id AND BINARY p.trace_id=BINARY t.trace_id" +
+		" WHERE " + scope + " AND p.agent_uuid=? AND BINARY p.agent_uuid=BINARY ? AND p.start_ns>=? AND p.start_ns<?"
+	args = append(args, p.AgentUUID, p.AgentUUID, p.From*1000000, p.To*1000000)
+	siblingScope := "siblings.org_id=? AND BINARY siblings.org_id=BINARY ? AND siblings.space_id=? AND BINARY siblings.space_id=BINARY ?"
+	return s.diagnosisOutputIDs(ctx, tx, candidates, args, siblingScope, []any{org, org, p.SpaceID, p.SpaceID})
+}
+
+func (s *oceanBaseStore) diagnosisOutputIDs(ctx context.Context, tx *sql.Tx, candidates string, args []any, siblingScope string, siblingArgs []any) ([]any, error) {
+	candidates += " AND " + diagnosisOutputCandidate("t.")
+	var spanCount, markerBytes int64
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*),COALESCE(SUM(OCTET_LENGTH(t.attributes)+OCTET_LENGTH(t.resource_attributes)),0)"+candidates, args...).Scan(&spanCount, &markerBytes); err != nil {
+		return nil, err
+	}
+	if spanCount == 0 {
+		return nil, nil
+	}
+	if spanCount > traceWindowSpanLimit || markerBytes > traceWindowSourceByteLimit {
+		return nil, tracePageUnsupported{"diagnosis_output_candidate_limit"}
+	}
+	const maxExcludedTraces = 10000
+	query := "SELECT c.trace_id FROM (SELECT t.trace_id, COUNT(*) AS output_count" + candidates +
+		" AND " + diagnosisOutputSpanSQL() + "=1 GROUP BY BINARY t.trace_id,t.trace_id) c" +
+		" WHERE c.output_count=(SELECT COUNT(*) FROM " + s.tracesTable() + " siblings WHERE " + siblingScope +
+		" AND siblings.trace_id=c.trace_id AND BINARY siblings.trace_id=BINARY c.trace_id) LIMIT ?"
+	rows, err := scanReadModelRows(ctx, tx, query, append(append(args, siblingArgs...), maxExcludedTraces+1)...)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) > maxExcludedTraces {
+		return nil, tracePageUnsupported{"diagnosis_output_exclusion_limit"}
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	excluded := make([]any, 0, len(rows))
+	for _, row := range rows {
+		id, ok := row["trace_id"].(string)
+		if !ok || id == "" {
+			return nil, fmt.Errorf("invalid diagnosis output trace identity")
+		}
+		excluded = append(excluded, id)
+	}
+	return excluded, nil
+}
+
+func diagnosisOutputExclusion(column string, excluded []any) string {
+	if len(excluded) == 0 {
+		return ""
+	}
+	return " AND BINARY " + column + " NOT IN (" + placeholders(len(excluded)) + ")"
+}
+
 func (s *oceanBaseStore) readModelPage(ctx context.Context, org string, p nativeListParams) (any, error) {
 	where, args, err := readModelWhere(org, p)
 	if e, ok := err.(tracePageUnsupported); ok {
@@ -1231,6 +1297,20 @@ func (s *oceanBaseStore) readModelPage(ctx context.Context, org string, p native
 	if incompleteContent > 0 {
 		return readModelUnsupported("content_projection_incomplete"), nil
 	}
+	exclusion := ""
+	var excluded []any
+	if p.Purpose == agentTraceListPurpose {
+		excluded, err = s.readModelDiagnosisOutputIDs(ctx, tx, org, p)
+		if unsupported, ok := err.(tracePageUnsupported); ok {
+			return readModelUnsupported(unsupported.reason), nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		exclusion = diagnosisOutputExclusion("p.trace_id", excluded)
+		where += exclusion
+		args = append(args, excluded...)
+	}
 	var total int
 	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+projections+" p WHERE "+where, args...).Scan(&total); err != nil {
 		return nil, err
@@ -1243,7 +1323,7 @@ func (s *oceanBaseStore) readModelPage(ctx context.Context, org string, p native
 		}
 		// The same repeatable-read snapshot and typed summary table supply this
 		// count. No canonical JSON or raw spans are scanned or decoded here.
-		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+projections+" p WHERE "+windowWhere, windowArgs...).Scan(&windowTotal); err != nil {
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+projections+" p WHERE "+windowWhere+exclusion, append(windowArgs, excluded...)...).Scan(&windowTotal); err != nil {
 			return nil, err
 		}
 	}
@@ -1322,6 +1402,9 @@ func (s *oceanBaseStore) readModelPage(ctx context.Context, org string, p native
 	}
 	meta := map[string]any{"contract": traceReadModelContract, "queryMode": "read_model", "queryContract": traceReadModelContract, "environmentSemantics": "root-span-resource-v1", "userIdentitySemantics": "trace-sdk-user-id-v1", "complete": true, "projection_context": p.ProjectionContext, "from": p.From, "to": p.To, "space_id": p.SpaceID, "agent_product": p.AgentProduct, "user": p.User, "agent_uuid": p.AgentUUID, "page": p.Page, "limit": p.Limit, "totalItems": total, "windowTotalItems": windowTotal, "totalPages": (total + p.Limit - 1) / p.Limit}
 	meta["contentCoverageStrategy"] = contentStrategy
+	if p.Purpose != "" {
+		meta["purpose"] = p.Purpose
+	}
 	if p.TokenNullsLast {
 		meta["tokenNullsLast"] = true
 	}

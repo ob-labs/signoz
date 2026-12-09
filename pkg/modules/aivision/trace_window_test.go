@@ -170,6 +170,16 @@ func TestRecoveryWindowParserRejectsExpansionAndRepeatedControls(t *testing.T) {
 	require.Equal(t, " owner ", physical.User)
 	require.Equal(t, " product ", physical.AgentProduct)
 
+	scopedRequest := httptest.NewRequest("GET", base, nil)
+	scopedRequest.Header.Set(traceWindowPurposeHeader, agentTraceListPurpose)
+	scoped, _, e := h.traceWindowParams(scopedRequest)
+	require.NoError(t, e)
+	require.Equal(t, agentTraceListPurpose, scoped.Purpose)
+
+	scopedRequest.Header.Add(traceWindowPurposeHeader, "unknown")
+	_, _, e = h.traceWindowParams(scopedRequest)
+	require.Error(t, e)
+
 	for _, suffix := range []string{"&raw=true", "&username=x", "&projection_context=bad", "&agent_uuid=other"} {
 		_, _, e := h.traceWindowParams(httptest.NewRequest("GET", base+suffix, nil))
 		require.Error(t, e)

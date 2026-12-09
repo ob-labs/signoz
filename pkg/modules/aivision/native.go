@@ -25,6 +25,7 @@ type nativeListParams struct {
 	SpaceID           string
 	AgentProduct      string
 	AgentUUID         string
+	Purpose           string
 	TraceID           string
 	TraceIDs          []string
 	SessionID         string

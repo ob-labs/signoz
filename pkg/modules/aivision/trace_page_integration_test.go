@@ -77,6 +77,58 @@ func TestOceanBaseNativeTracePage(t *testing.T) {
 		return result
 	}
 
+	t.Run("agent_trace_list_excludes_only_diagnosis_output_traces", func(t *testing.T) {
+		const space = "agent-trace-list"
+		span := func(index int, name, service, resourceService string) tracePageIntegrationSpan {
+			root, _ := fixture.pair(space, index)
+			root.name, root.service = name, service
+			root.start += int64(index * 1000)
+			if resourceService != "" {
+				root.resource["service.name"] = resourceService
+			}
+			root.attributes["record.body"] = "opaque body"
+			root.attributes["job_uuid"] = "job"
+			root.attributes["task_uuid"] = "task"
+			root.resource["ant.agent.env"] = "local"
+			return root
+		}
+		result := span(9, "diagnosis_record", "agentlens", "agentlens")
+		result.resource["ant.agent.env"] = "internal"
+		stats := span(8, "task_stats", "agentlens", "")
+		stats.resource["ant.agent.env"] = "internal"
+		sameName := span(7, "diagnosis_record", "codex", "codex")
+		mixed := span(6, "diagnosis_record", "", "agentlens")
+		_, tool := fixture.pair(space, 6)
+		blank := span(5, "task_stats", "", "agentlens")
+		blank.attributes["task_uuid"] = "\u00a0\u2002\t\n\u001c"
+		conflict := span(4, "diagnosis_record", "codex", "agentlens")
+		number := span(3, "diagnosis_record", "agentlens", "agentlens")
+		number.attributes["record.body"] = 42
+		missing := span(2, "task_stats", "agentlens", "agentlens")
+		delete(missing.attributes, "job_uuid")
+		fixture.insert(t, []tracePageIntegrationSpan{result, stats, sameName, mixed, tool, blank, conflict, number, missing})
+
+		ordinary := query(t, space, nil)
+		require.Len(t, tracePageIntegrationItems(t, ordinary), 8)
+		require.NotContains(t, ordinary["meta"], "purpose")
+		params := url.Values{"purpose": {agentTraceListPurpose}, "limit": {"1"}}
+		first := query(t, space, params)
+		meta := first["meta"].(map[string]any)
+		require.Equal(t, agentTraceListPurpose, meta["purpose"])
+		require.EqualValues(t, 6, meta["totalItems"])
+		require.EqualValues(t, 6, meta["totalPages"])
+		require.Equal(t, []string{sameName.traceID}, tracePageIntegrationIDs(t, first))
+		require.Equal(t, map[string]int{"local": 6}, tracePageIntegrationFacet(t, first, "env"))
+
+		params.Set("limit", "6")
+		all := query(t, space, params)
+		require.Equal(t, []string{missing.traceID, number.traceID, conflict.traceID, blank.traceID, mixed.traceID, sameName.traceID}, tracePageIntegrationIDs(t, all))
+		params.Set("trace_id", result.traceID)
+		empty := query(t, space, params)
+		require.Equal(t, agentTraceListPurpose, empty["meta"].(map[string]any)["purpose"])
+		require.Empty(t, tracePageIntegrationItems(t, empty))
+	})
+
 	t.Run("bounded_small_preview_and_append", func(t *testing.T) {
 		const space = "preview"
 		root, child := fixture.pair(space, 1)
@@ -592,6 +644,7 @@ type tracePageIntegrationFixture struct {
 
 type tracePageIntegrationSpan struct {
 	scope, traceID, spanID, parent string
+	name, service                  string
 	start, end                     int64
 	resource, attributes           map[string]any
 }
@@ -618,7 +671,7 @@ func (f tracePageIntegrationFixture) insert(t *testing.T, spans []tracePageInteg
 	tx, err := f.db.BeginTx(context.Background(), nil)
 	require.NoError(t, err)
 	defer tx.Rollback()
-	statement, err := tx.Prepare("INSERT INTO " + f.table + " (org_id, space_id, timestamp, trace_id, span_id, parent_span_id, span_name, span_kind, start_time_unix_nano, end_time_unix_nano, duration_nano, scope_attributes, resource_attributes, attributes, events, links, payload, user_id, agent_product, status_code) VALUES (?, ?, ?, ?, ?, ?, 'fixture', 'Internal', ?, ?, ?, '{}', ?, ?, '[]', '[]', '{}', 'subject', 'Codex', 1)")
+	statement, err := tx.Prepare("INSERT INTO " + f.table + " (org_id, space_id, timestamp, trace_id, span_id, parent_span_id, span_name, span_kind, service_name, start_time_unix_nano, end_time_unix_nano, duration_nano, scope_attributes, resource_attributes, attributes, events, links, payload, user_id, agent_product, status_code) VALUES (?, ?, ?, ?, ?, ?, ?, 'Internal', ?, ?, ?, ?, '{}', ?, ?, '[]', '[]', '{}', 'subject', 'Codex', 1)")
 	require.NoError(t, err)
 	defer statement.Close()
 	for _, span := range spans {
@@ -626,7 +679,11 @@ func (f tracePageIntegrationFixture) insert(t *testing.T, spans []tracePageInteg
 		require.NoError(t, err)
 		attributes, err := json.Marshal(span.attributes)
 		require.NoError(t, err)
-		_, err = statement.Exec(f.org, span.scope, span.start, span.traceID, span.spanID, span.parent, span.start, span.end, span.end-span.start, string(resource), string(attributes))
+		name := span.name
+		if name == "" {
+			name = "fixture"
+		}
+		_, err = statement.Exec(f.org, span.scope, span.start, span.traceID, span.spanID, span.parent, name, span.service, span.start, span.end, span.end-span.start, string(resource), string(attributes))
 		require.NoError(t, err)
 	}
 	require.NoError(t, tx.Commit())

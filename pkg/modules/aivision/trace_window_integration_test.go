@@ -78,6 +78,54 @@ func TestOceanBaseRecoveryWindowMergesAndFallsBack(t *testing.T) {
 	require.EqualValues(t, 5, meta["spanCount"])
 	require.EqualValues(t, 3, meta["rawSpanCount"])
 	require.Equal(t, "complete clean input", r["rows"].([]map[string]any)[0]["attributes.gen_ai.input.messages"])
+	t.Run("agent_trace_list_excludes_dirty_outputs_before_wire_budget", func(t *testing.T) {
+		const space = "diagnosis-window"
+		real, tool := fixture.pair(space, 101)
+		real.name = "task_stats"
+		dirtyOutput, _ := fixture.pair(space, 102)
+		mixed, mixedTool := fixture.pair(space, 103)
+		for _, span := range []*tracePageIntegrationSpan{&dirtyOutput, &mixed} {
+			span.name = "diagnosis_record"
+			span.service = "agentlens"
+			span.resource["service.name"] = "agentlens"
+			span.attributes["record.body"] = "opaque body"
+			span.attributes["job_uuid"] = "job"
+			span.attributes["task_uuid"] = "task"
+		}
+		dirtyOutput.attributes["record.body"] = strings.Repeat("diagnosis result ", 4096)
+		fixture.insert(t, []tracePageIntegrationSpan{real, tool, dirtyOutput, mixed, mixedTool})
+		_, err := store.backfillTraceSources(ctx, org, space, 100)
+		require.NoError(t, err)
+		visible := projection
+		visible.SpaceID, visible.TraceID = space, real.traceID
+		visible.Row, err = json.Marshal(map[string]any{"trace_id": real.traceID, "start_time_unix_nano": fmt.Sprint(real.start), "span_count": 2})
+		require.NoError(t, err)
+		reply, err := store.publishTraceProjection(ctx, org, visible)
+		require.NoError(t, err)
+		require.Equal(t, true, reply.(map[string]any)["published"])
+
+		query := p
+		query.SpaceID = space
+		const budget = traceWindowEnvelopeReserve + 16384
+		_, err = store.traceWindowWithPayloadLimit(ctx, org, query, false, budget)
+		require.ErrorIs(t, err, errTraceWindowPayloadBudget)
+		query.Purpose = agentTraceListPurpose
+		scoped, err := store.traceWindowWithPayloadLimit(ctx, org, query, false, budget)
+		require.NoError(t, err)
+		result := scoped.(map[string]any)
+		meta := result["meta"].(map[string]any)
+		require.Equal(t, agentTraceListPurpose, meta["purpose"])
+		require.Equal(t, false, meta["raw"])
+		require.EqualValues(t, 2, meta["traceCount"])
+		require.EqualValues(t, 4, meta["spanCount"])
+		require.EqualValues(t, 2, meta["rawSpanCount"])
+		rows := result["rows"].([]map[string]any)
+		raw := result["raw"].([]map[string]any)
+		require.Len(t, rows, 1)
+		require.Len(t, raw, 1)
+		require.Equal(t, real.traceID, rows[0]["trace_id"])
+		require.Equal(t, mixed.traceID, raw[0]["traceId"])
+	})
 	// A denormalized summary can exceed the transfer budget even while every
 	// complete raw Span fits. The alternate representation must retain the same
 	// snapshot, all Trace/Span identities and explicit raw-only metadata.

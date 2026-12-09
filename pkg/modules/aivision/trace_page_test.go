@@ -225,6 +225,7 @@ func TestTracePageHandlerAuthenticatesBeforeCapabilityResponse(t *testing.T) {
 func TestTracePageHandlerUnsupportedQueriesNeverTouchStorage(t *testing.T) {
 	for _, params := range []url.Values{
 		{"unknown_capability": {"true"}},
+		{"purpose": {"diagnosis_input"}},
 		{"orderBy": {"input_tokens.desc"}},
 		{"searchType": {"input"}},
 		{"filters": {`[{"field":"name","op":"=","value":"root"}]`}},
