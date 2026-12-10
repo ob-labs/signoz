@@ -165,7 +165,7 @@ func (store *oceanBaseStore) tracePage(ctx context.Context, org string, p native
 		return nil, fmt.Errorf("%w: metadata window exceeds 200000 spans, 16 MiB metadata or 64 KiB per span; narrow the time range", errTracePageBudget)
 	}
 	if candidateBytes > traceWindowSourceByteLimit {
-		return nil, fmt.Errorf("%w: diagnosis output candidates exceed source byte budget; narrow the time range", errTracePageBudget)
+		return nil, tracePageBudgetError("diagnosis output candidates exceed source byte budget; narrow the time range")
 	}
 	// The exact page relation is reused for preflight, before JSON aggregation.
 	// Span bounds were encoded on write; only small facet values use the
@@ -788,6 +788,16 @@ func acquireTraceQuery(w http.ResponseWriter) bool {
 func releaseTraceQuery() { <-traceQuerySlots }
 
 var errTracePageBudget = errors.New("trace page exceeds resource budget")
+
+type tracePageBudgetError string
+
+func (err tracePageBudgetError) Error() string {
+	return errTracePageBudget.Error() + ": " + string(err)
+}
+
+func (tracePageBudgetError) Unwrap() error {
+	return errTracePageBudget
+}
 
 func writeTraceCapacityError(w http.ResponseWriter, status int, message string) {
 	w.Header().Set("Content-Type", "application/json")

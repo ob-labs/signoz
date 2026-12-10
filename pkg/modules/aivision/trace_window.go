@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strings"
 
+	signozerrors "github.com/SigNoz/signoz/pkg/errors"
 	"github.com/SigNoz/signoz/pkg/ingest"
 )
 
@@ -47,7 +48,7 @@ func (h *handler) traceWindowParams(r *http.Request) (nativeListParams, bool, er
 	p.ProjectionContext = r.URL.Query().Get("projection_context")
 	if purposes := r.Header.Values(traceWindowPurposeHeader); len(purposes) > 0 {
 		if len(purposes) != 1 || purposes[0] != agentTraceListPurpose {
-			return p, false, fmt.Errorf("invalid trace window purpose")
+			return p, false, signozerrors.NewInvalidInputf(signozerrors.CodeInvalidInput, "invalid trace window purpose")
 		}
 		p.Purpose = purposes[0]
 	}

@@ -48,6 +48,23 @@ func TestTracePageBudgetStopsBeforeRawAggregation(t *testing.T) {
 	}
 }
 
+func TestTracePageDiagnosisOutputBudgetPreservesCapacityError(t *testing.T) {
+	store, mock := pageMemoryStore(t)
+	mock.ExpectBegin()
+	pageMemoryReady(mock)
+	mock.ExpectQuery("SELECT COUNT").WillReturnRows(sqlmock.NewRows([]string{"count", "bytes", "max", "diagnosis_bytes"}).
+		AddRow(1, 512, 512, traceWindowSourceByteLimit+1))
+	mock.ExpectRollback()
+
+	result, err := store.tracePage(context.Background(), "org", nativeListParams{
+		From: 1790985600000, To: 1791244800000, Page: 1, Limit: 50, SpaceID: "space", Purpose: agentTraceListPurpose,
+	})
+	require.Nil(t, result)
+	require.ErrorIs(t, err, errTracePageBudget)
+	require.EqualError(t, err, "trace page exceeds resource budget: diagnosis output candidates exceed source byte budget; narrow the time range")
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 // The SQL envelope contains resource_attributes once. Decoding also exposes
 // the legacy resource alias, so its successful wire size can be larger than
 // the stored preflight even for plain ASCII without JSON escaping.

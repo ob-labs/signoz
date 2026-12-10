@@ -1182,7 +1182,7 @@ func (s *oceanBaseStore) diagnosisOutputIDs(ctx context.Context, tx *sql.Tx, can
 	for _, row := range rows {
 		id, ok := row["trace_id"].(string)
 		if !ok || id == "" {
-			return nil, fmt.Errorf("invalid diagnosis output trace identity")
+			return nil, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid diagnosis output trace identity")
 		}
 		excluded = append(excluded, id)
 	}
