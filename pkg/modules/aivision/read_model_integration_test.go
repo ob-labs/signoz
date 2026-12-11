@@ -48,10 +48,26 @@ func TestOceanBaseTraceReadModel(t *testing.T) {
 	start := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 	fixture := tracePageIntegrationFixture{db: db, table: store.tracesTable(), org: org, start: start}
 	spans := []tracePageIntegrationSpan{}
+	markOutput := func(span *tracePageIntegrationSpan, name string) {
+		span.name, span.service = name, "agentlens"
+		span.resource["service.name"] = "agentlens"
+		span.attributes["record.body"] = "opaque diagnosis body"
+		span.attributes["job_uuid"] = "job"
+		span.attributes["task_uuid"] = "task"
+	}
 	for i := 1; i <= 3; i++ {
 		root, child := fixture.pair("scope", i)
 		root.start += int64(i * 100)
 		child.start += int64(i * 100)
+		switch i {
+		case 1:
+			root.name = "task_stats"
+		case 2:
+			markOutput(&root, "diagnosis_record")
+		case 3:
+			markOutput(&root, "diagnosis_record")
+			markOutput(&child, "task_stats")
+		}
 		spans = append(spans, root, child)
 	}
 	fixture.insert(t, spans)
@@ -103,6 +119,33 @@ func TestOceanBaseTraceReadModel(t *testing.T) {
 	require.Len(t, rows, 3)
 	require.Equal(t, fmt.Sprintf("%032x", 3), rows[0]["trace_id"])
 	require.Equal(t, json.Number("9007199254740993"), rows[0]["total_tokens"])
+	t.Run("agent_trace_list_reuses_classification_across_counts_and_facets", func(t *testing.T) {
+		query := params
+		query.Purpose = agentTraceListPurpose
+		query.Limit = 1
+		result, err := store.readModelPage(ctx, org, query)
+		require.NoError(t, err)
+		page := result.(map[string]any)
+		require.Equal(t, true, page["supported"], "%v", page)
+		meta := page["meta"].(map[string]any)
+		require.Equal(t, agentTraceListPurpose, meta["purpose"])
+		require.Equal(t, 2, meta["totalItems"])
+		require.Equal(t, 2, meta["windowTotalItems"])
+		require.Equal(t, 2, meta["totalPages"])
+		require.Equal(t, fmt.Sprintf("%032x", 2), page["data"].([]map[string]any)[0]["trace_id"])
+		require.Equal(t, []nativeFacetValue{{Value: "alpha", Count: 1}, {Value: "beta", Count: 1}}, page["facets"].(nativeFacets)["tags"])
+
+		query.TraceID = fmt.Sprintf("%032x", 3)
+		result, err = store.readModelPage(ctx, org, query)
+		require.NoError(t, err)
+		page = result.(map[string]any)
+		require.Equal(t, true, page["supported"], "%v", page)
+		meta = page["meta"].(map[string]any)
+		require.Equal(t, agentTraceListPurpose, meta["purpose"])
+		require.Equal(t, 0, meta["totalItems"])
+		require.Equal(t, 2, meta["windowTotalItems"])
+		require.Empty(t, page["data"])
+	})
 	t.Run("canonical_token_order_preserves_zero_and_null", func(t *testing.T) {
 		// These are verified, ready summary documents. A Session helper may
 		// represent the no-call trace as zero, but its Trace total is unknown.

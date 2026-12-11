@@ -13,11 +13,13 @@ import (
 	"net/http"
 	"strings"
 
+	signozerrors "github.com/SigNoz/signoz/pkg/errors"
 	"github.com/SigNoz/signoz/pkg/ingest"
 )
 
 const publicWindowRowSQL = "JSON_REMOVE(p.row_json,'$._pricingInventoryV1','$._statistics._pricingInventoryV1')"
 const traceWindowContract = "native-trace-window-v1"
+const traceWindowPurposeHeader = "X-AIVision-Trace-Purpose"
 const traceWindowTraceLimit = 50000
 const traceWindowSpanLimit = 500000
 const traceWindowPayloadLimit = 24 * 1024 * 1024
@@ -44,6 +46,12 @@ func (h *handler) traceWindowParams(r *http.Request) (nativeListParams, bool, er
 	p.User, p.SpaceID, p.AgentProduct = r.URL.Query().Get("user"), r.URL.Query().Get("space_id"), r.URL.Query().Get("agent_product")
 	p.AgentUUID = r.URL.Query().Get("agent_uuid")
 	p.ProjectionContext = r.URL.Query().Get("projection_context")
+	if purposes := r.Header.Values(traceWindowPurposeHeader); len(purposes) > 0 {
+		if len(purposes) != 1 || purposes[0] != agentTraceListPurpose {
+			return p, false, signozerrors.NewInvalidInputf(signozerrors.CodeInvalidInput, "invalid trace window purpose")
+		}
+		p.Purpose = purposes[0]
+	}
 	raw := r.URL.Query().Get("raw")
 	if raw != "true" && raw != "false" {
 		return p, false, fmt.Errorf("raw must be true or false")
@@ -114,7 +122,34 @@ func (s *oceanBaseStore) traceMetricsWindow(ctx context.Context, org string, p n
 	return s.traceWindowRepresentation(ctx, org, p, rawOnly, traceWindowPayloadLimit, true)
 }
 
+func (s *oceanBaseStore) windowDiagnosisOutputIDs(ctx context.Context, tx *sql.Tx, org string, p nativeListParams) ([]any, error) {
+	scope, args, err := traceWindowScope(org, p, "t.")
+	if err != nil {
+		return nil, err
+	}
+	siblingScope, siblingArgs, err := traceWindowScope(org, p, "siblings.")
+	if err != nil {
+		return nil, err
+	}
+	candidates := " FROM " + s.tracesTable() + " t WHERE " + scope
+	// Dirty sources may not have a valid projection-level scope proof. Only
+	// exclude output groups whose every in-window span has the expected stamps.
+	for _, identity := range []struct{ key, value string }{
+		{"aivision.space.id", p.SpaceID}, {"aivision.agent.id", p.AgentUUID},
+	} {
+		if identity.value != "" {
+			value := pageJSONKey("t.resource_attributes", identity.key)
+			candidates += " AND JSON_TYPE(" + value + ")='STRING' AND BINARY JSON_UNQUOTE(" + value + ")=BINARY ?"
+			args = append(args, identity.value)
+		}
+	}
+	return s.diagnosisOutputIDs(ctx, tx, candidates, args, siblingScope, siblingArgs)
+}
+
 func (s *oceanBaseStore) traceWindowRepresentation(ctx context.Context, org string, p nativeListParams, rawOnly bool, payloadLimit int, metricsOnly bool) (any, error) {
+	if p.Purpose != "" && (p.Purpose != agentTraceListPurpose || metricsOnly || p.PricingInventory != pricingDisabled) {
+		return readModelUnsupported("unsupported_trace_window_purpose"), nil
+	}
 	scope, args, err := traceWindowScope(org, p, "")
 	if err != nil {
 		return nil, err
@@ -135,6 +170,19 @@ func (s *oceanBaseStore) traceWindowRepresentation(ctx context.Context, org stri
 	rawScope, rawArgs, err := traceWindowScope(org, p, "r.")
 	if err != nil {
 		return nil, err
+	}
+	if p.Purpose == agentTraceListPurpose {
+		excluded, err := s.windowDiagnosisOutputIDs(ctx, tx, org, p)
+		if unsupported, ok := err.(tracePageUnsupported); ok {
+			return readModelUnsupported(unsupported.reason), nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		scope += diagnosisOutputExclusion("trace_id", excluded)
+		args = append(args, excluded...)
+		rawScope += diagnosisOutputExclusion("r.trace_id", excluded)
+		rawArgs = append(rawArgs, excluded...)
 	}
 	if p.PricingInventory != pricingDisabled && p.AgentUUID != "" {
 		if metricsOnly && (p.PricingInventory == pricingMixed || p.PricingInventory == pricingGroups) {
@@ -312,6 +360,9 @@ func (s *oceanBaseStore) traceWindowRepresentation(ctx context.Context, org stri
 		return nil, fmt.Errorf("incomplete canonical recovery window")
 	}
 	meta := map[string]any{"from": p.From, "to": p.To, "space_id": p.SpaceID, "user": p.User, "agent_product": p.AgentProduct, "agent_uuid": p.AgentUUID, "projection_context": p.ProjectionContext, "raw": !useProjection, "traceCount": traceCount, "spanCount": spanCount, "rawSpanCount": rawSpanCount, "projectedTraceCount": cleanCount, "rawTraceCount": len(details), "omittedAgentTraceCount": cleanCount - int64(len(canonical))}
+	if p.Purpose != "" {
+		meta["purpose"] = p.Purpose
+	}
 	// Only external hydration of trusted summaries needs an epoch proof. Raw
 	// recovery remains independent of missing or unavailable derived controls.
 	if useProjection && len(canonical) > 0 {
