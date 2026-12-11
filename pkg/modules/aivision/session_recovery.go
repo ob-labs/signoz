@@ -14,7 +14,6 @@ import (
 )
 
 const sessionRecoveryContract = "native-session-recovery-v1"
-const traceRecoveryContract = "native-trace-recovery-v1"
 const sessionRecoveryRecordLimit = 16 << 20
 const sessionRecoveryWireLimit = 64 << 20
 const sessionRecoveryIDLimit = 100
@@ -83,10 +82,6 @@ func (s *sessionRecoveryResponse) write(frame []byte) error {
 }
 
 func (h *handler) serveSessionRecovery(ctx context.Context, w http.ResponseWriter, r *http.Request, org string) {
-	h.serveRecovery(ctx, w, r, org, false)
-}
-
-func (h *handler) serveRecovery(ctx context.Context, w http.ResponseWriter, r *http.Request, org string, spanFrames bool) {
 	if r.Method != http.MethodGet {
 		methodNotAllowed(w, http.MethodGet)
 		return
@@ -96,7 +91,6 @@ func (h *handler) serveRecovery(ctx context.Context, w http.ResponseWriter, r *h
 		h.writeBackendError(w, err)
 		return
 	}
-	p.RecoverySpans = spanFrames
 	// A slow reader must release both its read transaction and admission slot
 	// at the request deadline, even when the handler is blocked writing bytes.
 	controller := http.NewResponseController(w)
@@ -192,7 +186,7 @@ func (s *oceanBaseStore) streamSessionRecovery(ctx context.Context, org string, 
 	var lastID string
 	spanIDs := map[string]struct{}{}
 	finishTrace := func() error {
-		if lastID == "" || p.RecoverySpans {
+		if lastID == "" {
 			return nil
 		}
 		frame.WriteString("]}\n")
@@ -219,15 +213,13 @@ func (s *oceanBaseStore) streamSessionRecovery(ctx context.Context, org string, 
 				return errors.NewInternalf(errors.CodeInternal, "invalid Session recovery Trace count")
 			}
 			clear(spanIDs)
-			if !p.RecoverySpans {
-				encodedID, err := json.Marshal(id)
-				if err != nil {
-					return err
-				}
-				frame.WriteString(`{"kind":"trace","traceId":`)
-				frame.Write(encodedID)
-				frame.WriteString(`,"spans":[`)
+			encodedID, err := json.Marshal(id)
+			if err != nil {
+				return err
 			}
+			frame.WriteString(`{"kind":"trace","traceId":`)
+			frame.Write(encodedID)
+			frame.WriteString(`,"spans":[`)
 		}
 		if _, exists := spanIDs[sid]; exists {
 			return errors.NewInternalf(errors.CodeInternal, "duplicate Session recovery Span")
@@ -237,20 +229,6 @@ func (s *oceanBaseStore) streamSessionRecovery(ctx context.Context, org string, 
 		}
 		if err := compactNativeSpan(row); err != nil {
 			return err
-		}
-		if p.RecoverySpans {
-			// Retain the same snapshot, source limits and stream budget, while
-			// allowing many individually bounded spans in one large Trace.
-			encoded, err := json.Marshal(map[string]any{"kind": "span", "traceId": id, "span": row})
-			if err != nil {
-				return err
-			}
-			if err := write(append(encoded, '\n')); err != nil {
-				return err
-			}
-			spanIDs[sid] = struct{}{}
-			readSpans++
-			return nil
 		}
 		encoded, err := json.Marshal(row)
 		if err != nil {
@@ -283,9 +261,6 @@ func (s *oceanBaseStore) streamSessionRecovery(ctx context.Context, org string, 
 		"kind": "complete", "contract": sessionRecoveryContract,
 		"from": p.From, "to": p.To, "space_id": p.SpaceID, "user": p.User, "agent_product": p.AgentProduct, "agent_uuid": p.AgentUUID,
 		"traceCount": readTraces, "spanCount": readSpans,
-	}
-	if p.RecoverySpans {
-		footer["contract"] = traceRecoveryContract
 	}
 	if len(p.SessionIDs) > 0 {
 		footer["sessionIds"] = p.SessionIDs

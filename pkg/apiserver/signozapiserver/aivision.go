@@ -30,9 +30,10 @@ func (provider *provider) addAIVisionRoutes(router *mux.Router) error {
 		{"media/{mediaID}", "GET", "MediaMetadata", h.TraceMedia, traces},
 		{"traces", "GET", "Traces", h.Traces, traces},
 		{"traces/read-model/page", "GET", "ReadModelPage", h.ReadModel, traces},
+		{"traces/read-model/list-prepare", "POST", "ReadModelListPrepare", h.ReadModel, traces},
+		{"traces/read-model/list-page", "GET", "ReadModelListPage", h.ReadModel, traces},
 		{"traces/read-model/capabilities", "GET", "ReadModelCapabilities", h.ReadModel, traces},
 		{"traces/read-model/window", "GET", "ReadModelWindow", h.ReadModel, traces},
-		{"traces/read-model/recovery", "GET", "TraceReadModelRecovery", h.ReadModel, traces},
 		{"traces/read-model/metrics-window", "GET", "ReadModelMetricsWindow", h.ReadModel, traces},
 		{"traces/read-model/metrics-aggregate", "GET", "ReadModelMetricsAggregate", h.ReadModel, traces},
 		{"traces/read-model/operation-page", "GET", "ReadModelOperationPage", h.ReadModel, traces},
@@ -79,11 +80,8 @@ func (provider *provider) addAIVisionRoutes(router *mux.Router) error {
 			def.Request = new(map[string]any)
 			def.RequestContentType = "application/json"
 		}
-		if route.name == "SessionReadModelRecovery" || route.name == "TraceReadModelRecovery" {
+		if route.name == "SessionReadModelRecovery" {
 			def.Description = "Streams newline-delimited Trace records followed by a completion record. A stream without a completion record must be discarded."
-			if route.name == "TraceReadModelRecovery" {
-				def.Description = "Streams newline-delimited Span records followed by a completion record. A stream without a completion record must be discarded."
-			}
 			def.Response = new(string)
 			def.ResponseContentType = "application/x-ndjson"
 			def.RawResponse = true
@@ -108,12 +106,20 @@ func (provider *provider) addAIVisionRoutes(router *mux.Router) error {
 			return err
 		}
 	}
-	for _, action := range []string{"publish", "batch-publish", "backfill", "maintenance/resume"} {
+	for _, action := range []string{"publish", "batch-publish", "backfill", "maintenance/resume", "list-work", "list-publish"} {
+		method := http.MethodPost
+		if action == "list-work" {
+			method = http.MethodGet
+		}
 		secured := provider.authzMiddleware.AdminAccess(provider.authzMiddleware.CheckResources(h.ReadModel, authtypes.SigNozAdminRoleName))
 		def := handler.OpenAPIDef{ID: "AIVisionReadModel" + action, Tags: []string{"ai-vision"}, Summary: action, Request: new(map[string]any), RequestContentType: "application/json", Response: new(map[string]any), ResponseContentType: "application/json", SuccessStatusCode: http.StatusOK, SecuritySchemes: newScopedSecuritySchemes([]string{coretypes.ResourceTelemetryResourceTraces.Scope(coretypes.VerbRead)})}
+		if method == http.MethodGet {
+			def.Request = nil
+			def.RequestContentType = ""
+		}
 		if err := router.Handle("/api/v1/ai-vision/traces/read-model/"+action, handler.New(secured, def, handler.WithResourceDefs(handler.TelemetryResourceDef{Verb: coretypes.VerbRead, Category: coretypes.ActionCategoryDataAccess, Selector: querybuilder.TelemetrySelector, Resources: func(coretypes.ExtractorContext) ([]coretypes.ResourceWithID, error) {
 			return []coretypes.ResourceWithID{{Resource: coretypes.ResourceTelemetryResourceTraces, ID: "ai_vision/" + coretypes.WildCardSelectorString}}, nil
-		}}))).Methods(http.MethodPost).GetError(); err != nil {
+		}}))).Methods(method).GetError(); err != nil {
 			return err
 		}
 	}

@@ -194,7 +194,7 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 		}
 		// This describes the server protocol, independently of database health
 		// or optional schema readiness. Actual readers retain their own gates.
-		writeJSON(w, http.StatusOK, map[string]any{"supported": true, "contract": "native-trace-performance-capabilities-v1", "content_projection": "native-trace-content-v1", "operation_facts": true, "source_pages": true})
+		writeJSON(w, http.StatusOK, map[string]any{"supported": true, "contract": "native-trace-performance-capabilities-v1", "content_projection": "native-trace-content-v1", "operation_facts": true, "source_pages": true, "prepared_list": true})
 		return
 	}
 	if reason := h.backend.readModelUnavailable(); reason != "" {
@@ -202,7 +202,7 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch action {
-	case "source-page", "page", "window", "metrics-window", "metrics-aggregate", "operation-page", "batch-snapshot", "sessions/page", "sessions/recovery", "recovery", "snapshot":
+	case "list-prepare", "list-page", "list-work", "list-publish", "source-page", "page", "window", "metrics-window", "metrics-aggregate", "operation-page", "batch-snapshot", "sessions/page", "sessions/recovery", "snapshot":
 		if !acquireTraceQuery(w) {
 			return
 		}
@@ -213,6 +213,8 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 	var result any
 	var err error
 	switch action {
+	case "list-prepare", "list-page", "list-work", "list-publish":
+		result, err = h.traceListPreparedAction(r, ctx, org, action)
 	case "source-page":
 		if r.Method != http.MethodGet {
 			methodNotAllowed(w, http.MethodGet)
@@ -321,9 +323,6 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 		}
 	case "sessions/recovery":
 		h.serveSessionRecovery(ctx, w, r, org)
-		return
-	case "recovery":
-		h.serveRecovery(ctx, w, r, org, true)
 		return
 	case "publish":
 		var p traceProjection
