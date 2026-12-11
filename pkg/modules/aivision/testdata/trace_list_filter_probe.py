@@ -17,11 +17,11 @@ from unittest.mock import patch
 
 
 def _cases(extra):
-    def case(name, mode, changes, predicate, order=None, cold_sources='zero'):
+    def case(name, mode, changes, predicate, order=None, cold_sources='zero', source_reason=None):
         selected = [i for i in range(extra) if predicate(i)]
         selected.sort(key=order or (lambda i: i), reverse=True)
         return {'name': name, 'mode': mode, 'changes': changes, 'indices': selected,
-                'cold_sources': cold_sources}
+                'cold_sources': cold_sources, 'source_reason': source_reason}
 
     def condition(field, op, value):
         return {'field': field, 'op': op, 'value': value}
@@ -43,6 +43,29 @@ def _cases(extra):
             'tags': ['cohort-odd'], 'scene': 'batch', 'filters': [
                 condition('status_code', '=', 1), condition('duration_ms', '>=', 2000)]},
             lambda i: i % 4 == 1 and i % 5 != 0 and i % 3 != 0),
+        # NativeTracePage sends typed filters for these visible dimensions,
+        # not the equivalent env/username shortcut parameters above.
+        case('ui-env-user-filters', 'read_model', {'filters': [
+            condition('environment', '=', 'staging'), condition('userId', '=', 'wide-user-1')]},
+            lambda i: i % 4 == 1),
+        case('ui-visible-combination', 'read_model', {'tags': ['cohort-odd'], 'filters': [
+            condition('environment', '=', 'staging'), condition('userId', '=', 'wide-user-1'),
+            condition('status_code', '=', 1), condition('duration_ms', '>=', 2000),
+            condition('span_count', '>=', 1), condition('total_tokens', '>=', 100)]},
+            lambda i: i % 4 == 1 and i % 5 != 0 and i % 3 != 0 and 12 + 10 * (i % 10) >= 100),
+        # Scene is currently hidden from the picker, but restored URL/state can
+        # still send this any-observation predicate. Its cold raw read is the
+        # current contract, not a claim of indexed metadata-only evaluation.
+        case('restored-scene-filter', 'prepared_summary', {'tags': ['cohort-odd'], 'filters': [
+            condition('resource.attributes.ant.agent.scene', '=', 'batch')]}, lambda i: i % 2 == 1,
+            cold_sources='positive', source_reason='any-observation scene; restored URL/state only'),
+        case('restored-scene-full-combination', 'prepared_summary', {'tags': ['cohort-odd'], 'filters': [
+            condition('environment', '=', 'staging'), condition('userId', '=', 'wide-user-1'),
+            condition('resource.attributes.ant.agent.scene', '=', 'batch'),
+            condition('status_code', '=', 1), condition('duration_ms', '>=', 2000),
+            condition('span_count', '>=', 1), condition('total_tokens', '>=', 100)]},
+            lambda i: i % 4 == 1 and i % 5 != 0 and i % 3 != 0 and 12 + 10 * (i % 10) >= 100,
+            cold_sources='positive', source_reason='any-observation scene; restored URL/state only'),
         # Public lower bounds below 100 are rejected before storage. An upper
         # bound exercises valid low-Token predicates outside the indexed path.
         case('low-token-upper-bound-50', 'prepared_summary', {'username': 'wide-user-2',
@@ -204,13 +227,15 @@ def run_filter_matrix(*, provider, space, config, params, ready, call, run_backg
             'firstCode': first['code'], 'firstUpstreamBytes': first['readBytes'],
             'preparationCompletionSeconds': round(preparation_seconds, 6),
             'workerSourceCalls': _source_calls(cold_delta), 'coldSourceExpectation': case['cold_sources'],
+            'coldSourceReason': case['source_reason'],
             'requestDeltas': cold_delta,
             'foregroundPeakRssMiB': peak_mib()}), flush=True)
         if case['cold_sources'] == 'zero':
             assert _source_calls(cold_delta) == 0, ('metadata-only preparation read raw source', case['name'], cold_delta)
         elif case['cold_sources'] == 'positive':
-            # The 20 MiB root cannot carry complete content in its projection.
-            assert _source_calls(cold_delta) > 0, ('full content was not verified', case['name'], cold_delta)
+            # Full-content cases need the 20 MiB root; restored scene predicates
+            # retain the existing any-observation source verification contract.
+            assert _source_calls(cold_delta) > 0, ('expected source verification did not occur', case['name'], cold_delta)
 
         if case['mode'] == 'read_model':
             typed_query = TraceListQuery(space, None, query)
