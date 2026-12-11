@@ -113,6 +113,21 @@ func TestOceanBasePreparedTraceList(t *testing.T) {
 			span.end = span.start + int64(time.Second)
 			span.resource = map[string]any{"aivision.space.id": "scope", "aivision.agent.id": "agent", "ant.agent.env": "prod"}
 			span.attributes = map[string]any{"gen_ai.operation.name": "chat", "gen_ai.user.id": "tester", "gen_ai.usage.input_tokens": 1, "gen_ai.usage.output_tokens": 1, "gen_ai.input.messages": strings.Repeat("w", 256<<10), "gen_ai.output.messages": "wide-output"}
+			if os.Getenv("SIGNOZ_TEST_TRACE_LIST_FILTER_STRESS") == "1" {
+				span.end = span.start + int64(time.Duration(1+i%3)*time.Second)
+				span.resource["ant.agent.env"] = []string{"prod", "staging"}[i%2]
+				span.resource["ant.agent.scene"] = []string{"chat", "batch"}[i%2]
+				span.attributes["gen_ai.user.id"] = fmt.Sprintf("wide-user-%d", i%4)
+				span.attributes["langfuse.trace.tags"] = []string{[]string{"cohort-even", "cohort-odd"}[i%2]}
+				span.attributes["gen_ai.usage.input_tokens"] = 10 * (1 + i%10)
+				span.attributes["gen_ai.usage.output_tokens"] = 2
+				span.attributes["gen_ai.request.model"] = fmt.Sprintf("wide-model-%d", i%3)
+				span.attributes["fixture.error"] = i%5 == 0
+				span.attributes["gen_ai.input.messages"] = strings.Repeat("w", 256<<10) + fmt.Sprintf(" WIDE_NEEDLE_GROUP_%d", i%7)
+				if i%11 == 0 {
+					span.attributes["gen_ai.output.messages"] = "wide-output-special"
+				}
+			}
 			insertPreparedListFixture(t, fixture, []tracePageIntegrationSpan{span})
 		}
 	}
@@ -127,13 +142,27 @@ func TestOceanBasePreparedTraceList(t *testing.T) {
 	h := &handler{backend: &oceanBaseStore{db: db, cfg: cfg}, cfg: cfg}
 	var lock sync.Mutex
 	foreground := map[string]int{}
+	requestCounts := map[string]map[string]int{}
 	forbidden := []string{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/__fixture__/request-counts" {
+			lock.Lock()
+			defer lock.Unlock()
+			_ = json.NewEncoder(w).Encode(requestCounts)
+			return
+		}
+		lock.Lock()
+		identity := r.Header.Get("SIGNOZ-API-KEY")
+		if requestCounts[identity] == nil {
+			requestCounts[identity] = map[string]int{}
+		}
+		requestCounts[identity][r.URL.Path]++
+		lock.Unlock()
 		if r.Header.Get("SIGNOZ-API-KEY") == "foreground" {
 			lock.Lock()
 			foreground[r.URL.Path]++
 			allowed := strings.HasSuffix(r.URL.Path, "/read-model/page") || strings.HasSuffix(r.URL.Path, "/list-prepare") || strings.HasSuffix(r.URL.Path, "/list-page")
-			if !allowed {
+			if !allowed || strings.HasSuffix(r.URL.Path, "/read-model/page") && r.URL.Query().Get("metadata_only") != "true" {
 				forbidden = append(forbidden, r.URL.Path)
 			}
 			lock.Unlock()
@@ -165,7 +194,7 @@ func insertPreparedListFixture(t *testing.T, f tracePageIntegrationFixture, span
 	tx, err := f.db.BeginTx(context.Background(), nil)
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
-	statement, err := tx.Prepare("INSERT INTO " + f.table + " (org_id, space_id, timestamp, trace_id, span_id, parent_span_id, span_name, span_kind, start_time_unix_nano, end_time_unix_nano, duration_nano, scope_attributes, resource_attributes, attributes, events, links, payload, user_id, agent_product, status_code) VALUES (?, ?, ?, ?, ?, ?, 'fixture', 'Internal', ?, ?, ?, '{}', ?, ?, '[]', '[]', '{}', 'subject', 'OpenCode', 1)")
+	statement, err := tx.Prepare("INSERT INTO " + f.table + " (org_id, space_id, timestamp, trace_id, span_id, parent_span_id, span_name, span_kind, start_time_unix_nano, end_time_unix_nano, duration_nano, scope_attributes, resource_attributes, attributes, events, links, payload, user_id, agent_product, status_code) VALUES (?, ?, ?, ?, ?, ?, 'fixture', 'Internal', ?, ?, ?, '{}', ?, ?, '[]', '[]', '{}', 'subject', 'OpenCode', ?)")
 	require.NoError(t, err)
 	defer statement.Close()
 	for _, span := range spans {
@@ -173,7 +202,11 @@ func insertPreparedListFixture(t *testing.T, f tracePageIntegrationFixture, span
 		require.NoError(t, err)
 		attributes, err := json.Marshal(span.attributes)
 		require.NoError(t, err)
-		_, err = statement.Exec(f.org, span.scope, span.start, span.traceID, span.spanID, span.parent, span.start, span.end, span.end-span.start, string(resource), string(attributes))
+		status := 1
+		if span.attributes["fixture.error"] == true {
+			status = 2
+		}
+		_, err = statement.Exec(f.org, span.scope, span.start, span.traceID, span.spanID, span.parent, span.start, span.end, span.end-span.start, string(resource), string(attributes), status)
 		require.NoError(t, err)
 	}
 	require.NoError(t, tx.Commit())

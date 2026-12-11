@@ -740,20 +740,33 @@ func (h *handler) traceListPreparedAction(r *http.Request, ctx context.Context, 
 // wholly contained in the requested window. Boundary traces always use source
 // pages. Content is optional and byte-preflighted independently of metadata.
 func traceListQueryNeedsContent(spec map[string]any) bool {
-	for _, key := range []string{"keyword", "input_keyword"} {
-		if value, ok := spec[key].(string); ok && value != "" {
-			return true
-		}
+	if value, ok := spec["input_keyword"].(string); ok && value != "" {
+		return true
 	}
-	raw, _ := json.Marshal(spec["filters"])
-	value := strings.ToLower(string(raw))
-	for _, field := range []string{"input", "output", "arguments", "result"} {
-		if strings.Contains(value, field) {
+	searchType, present := spec["searchType"]
+	if !present {
+		searchType = spec["search_type"]
+	}
+	if value, ok := spec["keyword"].(string); ok && value != "" && (searchType == "input" || searchType == "output") {
+		return true
+	}
+	// The worker sends normalized filter objects. Inspect exact field names:
+	// Token metadata and predicate values can contain "input" or "result"
+	// without requiring full IO. Keep preview/content requirements aligned with
+	// the consumer; any-observation tool predicates still require raw sources.
+	filters, _ := spec["filters"].([]any)
+	for _, item := range filters {
+		filter, _ := item.(map[string]any)
+		field, _ := filter["field"].(string)
+		switch field {
+		case "attributes.gen_ai.input.messages", "attributes.gen_ai.output.messages", "ioPreview",
+			"attributes.gen_ai.tool.call.arguments", "attributes.gen_ai.tool.call.result":
 			return true
 		}
 	}
 	return false
 }
+
 func (s *oceanBaseStore) traceListReusableProjection(ctx context.Context, tx *sql.Tx, org string, p traceListPrepareRequest, candidate map[string]any, budget int64) (map[string]any, bool, int64, error) {
 	if budget <= 0 {
 		return nil, false, 0, nil

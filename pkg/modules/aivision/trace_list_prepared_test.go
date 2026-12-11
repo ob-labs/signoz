@@ -196,6 +196,7 @@ func TestPreparedReuseRejectsLargeContentBeforeSelectingIt(t *testing.T) {
 	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
 	p := validPreparedRequest()
 	p.QuerySpec["keyword"] = "needle"
+	p.QuerySpec["searchType"] = "input"
 	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT OCTET_LENGTH").WithArgs("org", "space", "abc", int64(1), p.ProjectionContext, "owner", "product", int64(100000000), int64(200000000)).WillReturnRows(sqlmock.NewRows([]string{"size"}).AddRow(3 << 20))
 	mock.ExpectRollback()
@@ -343,4 +344,64 @@ func TestPreparedRoutesKeepInvalidInputHTTPClassification(t *testing.T) {
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
+}
+
+func TestPreparedContentClassificationUsesPredicateFields(t *testing.T) {
+	for _, tc := range []struct {
+		name, spec string
+		content    bool
+	}{
+		{"input Tokens", `{"filters":[{"field":"input_tokens","op":">=","value":1}]}`, false},
+		{"output Tokens", `{"filters":[{"field":"attributes.gen_ai.usage.output_tokens","op":">=","value":1}]}`, false},
+		{"name value resembles content", `{"filters":[{"field":"name","op":"LIKE","value":"result input output arguments"}]}`, false},
+		{"Trace ID search", `{"keyword":"input","searchType":"traceId"}`, false},
+		{"default Trace ID search", `{"keyword":"result"}`, false},
+		{"any observation metadata", `{"filters":[{"field":"attributes.gen_ai.request.model","op":"=","value":"input-model"}]}`, false},
+		{"input search", `{"keyword":"needle","searchType":"input"}`, true},
+		{"output search", `{"keyword":"needle","searchType":"output"}`, true},
+		{"input search alias", `{"keyword":"needle","search_type":"input"}`, true},
+		{"input keyword", `{"input_keyword":"needle"}`, true},
+		{"empty keyword", `{"keyword":"","searchType":"input"}`, false},
+		{"input field", `{"filters":[{"field":"attributes.gen_ai.input.messages","op":"LIKE","value":"needle"}]}`, true},
+		{"output field", `{"filters":[{"field":"attributes.gen_ai.output.messages","op":"LIKE","value":"needle"}]}`, true},
+		{"preview field", `{"filters":[{"field":"ioPreview","op":"IS_NOT_NULL"}]}`, true},
+		{"tool arguments", `{"filters":[{"field":"attributes.gen_ai.tool.call.arguments","op":"LIKE","value":"needle"}]}`, true},
+		{"tool result", `{"filters":[{"field":"attributes.gen_ai.tool.call.result","op":"LIKE","value":"needle"}]}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var spec map[string]any
+			require.NoError(t, json.Unmarshal([]byte(tc.spec), &spec))
+			require.Equal(t, tc.content, traceListQueryNeedsContent(spec))
+		})
+	}
+}
+
+func TestPreparedMetadataFilterReusesProjectionWithoutCompleteContent(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+	p := validPreparedRequest()
+	require.NoError(t, json.Unmarshal([]byte(`{"filters":[{"field":"input_tokens","op":">=","value":1}]}`), &p.QuerySpec))
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT OCTET_LENGTH\(p.metadata_json_v1\)`).
+		WillReturnRows(sqlmock.NewRows([]string{"size"}).AddRow(512))
+	mock.ExpectQuery(`SELECT p.metadata_json_v1,p.preview_json`).
+		WillReturnRows(sqlmock.NewRows([]string{"row", "preview"}).AddRow(
+			`{"trace_id":"abc","input_tokens":7,"_contentComplete":false}`,
+			`{"version":"native-trace-preview-v1","complete":true,"input":"preview","output":null,"inputTruncated":true,"outputTruncated":false,"rootObservationId":"root"}`))
+	mock.ExpectRollback()
+	tx, err := s.beginReadModel(context.Background(), false)
+	require.NoError(t, err)
+	row, content, size, err := s.traceListReusableProjection(context.Background(), tx, "org", p,
+		map[string]any{"trace_id": "abc", "source_revision": int64(1)}, 16<<20)
+	require.NoError(t, err)
+	require.False(t, content)
+	require.NotNil(t, row)
+	require.Equal(t, "7", row["input_tokens"].(json.Number).String())
+	require.Equal(t, int64(1), row["sourceRevision"])
+	require.NotContains(t, row, "attributes.gen_ai.input.messages")
+	require.Positive(t, size)
+	require.NoError(t, tx.Rollback())
+	require.NoError(t, mock.ExpectationsWereMet())
 }

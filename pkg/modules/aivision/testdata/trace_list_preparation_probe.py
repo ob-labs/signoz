@@ -280,5 +280,10 @@ with patch.object(provider, '_context', return_value=(_SigNozClient(config), con
             after = list(pool.map(measured, range(6)))
         assert all(item['code'] == 0 for item in after)
         summarize('after-overload', after, time.perf_counter()-at)
+    if os.environ.get('SIGNOZ_TEST_TRACE_LIST_FILTER_STRESS') == '1':
+        from trace_list_filter_probe import run_filter_matrix
+        run_filter_matrix(provider=provider, space=space, config=config, params=wide_params,
+            ready=ready, call=call, run_background=run_background, peak_mib=peak_mib,
+            extra=extra, endpoint=endpoint)
     print(json.dumps({'phase': 'foreground-complete', 'foregroundPeakRssMiB': peak_mib(),
                       'measuredPages': len(measurements), 'wideTargetTraces': 42+extra}), flush=True)
