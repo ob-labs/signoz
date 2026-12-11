@@ -49,6 +49,7 @@ type nativeListParams struct {
 	SpansOnly         bool
 	TraceOutline      bool
 	TracePreview      bool
+	RecoverySpans     bool
 }
 
 const nativeSpanProjection = `trace_id,

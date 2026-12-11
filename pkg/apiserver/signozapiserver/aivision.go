@@ -32,6 +32,7 @@ func (provider *provider) addAIVisionRoutes(router *mux.Router) error {
 		{"traces/read-model/page", "GET", "ReadModelPage", h.ReadModel, traces},
 		{"traces/read-model/capabilities", "GET", "ReadModelCapabilities", h.ReadModel, traces},
 		{"traces/read-model/window", "GET", "ReadModelWindow", h.ReadModel, traces},
+		{"traces/read-model/recovery", "GET", "TraceReadModelRecovery", h.ReadModel, traces},
 		{"traces/read-model/metrics-window", "GET", "ReadModelMetricsWindow", h.ReadModel, traces},
 		{"traces/read-model/metrics-aggregate", "GET", "ReadModelMetricsAggregate", h.ReadModel, traces},
 		{"traces/read-model/operation-page", "GET", "ReadModelOperationPage", h.ReadModel, traces},
@@ -78,8 +79,11 @@ func (provider *provider) addAIVisionRoutes(router *mux.Router) error {
 			def.Request = new(map[string]any)
 			def.RequestContentType = "application/json"
 		}
-		if route.name == "SessionReadModelRecovery" {
+		if route.name == "SessionReadModelRecovery" || route.name == "TraceReadModelRecovery" {
 			def.Description = "Streams newline-delimited Trace records followed by a completion record. A stream without a completion record must be discarded."
+			if route.name == "TraceReadModelRecovery" {
+				def.Description = "Streams newline-delimited Span records followed by a completion record. A stream without a completion record must be discarded."
+			}
 			def.Response = new(string)
 			def.ResponseContentType = "application/x-ndjson"
 			def.RawResponse = true

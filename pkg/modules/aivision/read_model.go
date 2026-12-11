@@ -202,7 +202,7 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch action {
-	case "source-page", "page", "window", "metrics-window", "metrics-aggregate", "operation-page", "batch-snapshot", "sessions/page", "sessions/recovery", "snapshot":
+	case "source-page", "page", "window", "metrics-window", "metrics-aggregate", "operation-page", "batch-snapshot", "sessions/page", "sessions/recovery", "recovery", "snapshot":
 		if !acquireTraceQuery(w) {
 			return
 		}
@@ -321,6 +321,9 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 		}
 	case "sessions/recovery":
 		h.serveSessionRecovery(ctx, w, r, org)
+		return
+	case "recovery":
+		h.serveRecovery(ctx, w, r, org, true)
 		return
 	case "publish":
 		var p traceProjection
