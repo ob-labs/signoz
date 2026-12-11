@@ -3,14 +3,15 @@ package ingest
 import (
 	"context"
 	"database/sql"
-	"fmt"
+
+	"github.com/SigNoz/signoz/pkg/errors"
 )
 
 // InitializeTraceListPreparationSchema only creates new bounded-cache tables.
 // It does not rebuild canonical projections or alter their maintenance fence.
 func InitializeTraceListPreparationSchema(ctx context.Context, db *sql.DB, prefix string) error {
 	if !tablePrefixPattern.MatchString(prefix) {
-		return fmt.Errorf("invalid table prefix")
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid table prefix")
 	}
 	for _, query := range []string{
 		"CREATE TABLE IF NOT EXISTS " + tableName(prefix, "trace_list_jobs") + ` (
@@ -35,7 +36,7 @@ func InitializeTraceListPreparationSchema(ctx context.Context, db *sql.DB, prefi
  ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`,
 	} {
 		if _, err := db.ExecContext(ctx, query); err != nil {
-			return fmt.Errorf("ensure prepared list schema: %w", err)
+			return errors.WrapInternalf(err, errors.CodeInternal, "ensure prepared list schema")
 		}
 	}
 	return nil

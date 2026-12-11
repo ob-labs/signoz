@@ -164,7 +164,7 @@ func insertPreparedListFixture(t *testing.T, f tracePageIntegrationFixture, span
 	t.Helper()
 	tx, err := f.db.BeginTx(context.Background(), nil)
 	require.NoError(t, err)
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	statement, err := tx.Prepare("INSERT INTO " + f.table + " (org_id, space_id, timestamp, trace_id, span_id, parent_span_id, span_name, span_kind, start_time_unix_nano, end_time_unix_nano, duration_nano, scope_attributes, resource_attributes, attributes, events, links, payload, user_id, agent_product, status_code) VALUES (?, ?, ?, ?, ?, ?, 'fixture', 'Internal', ?, ?, ?, '{}', ?, ?, '[]', '[]', '{}', 'subject', 'OpenCode', 1)")
 	require.NoError(t, err)
 	defer statement.Close()

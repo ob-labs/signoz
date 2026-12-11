@@ -10,7 +10,6 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"math"
 	"net/http"
 	"strconv"
@@ -18,6 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/SigNoz/signoz/pkg/errors"
 	"github.com/SigNoz/signoz/pkg/ingest"
 )
 
@@ -73,25 +73,25 @@ type traceListJob struct {
 
 func validateTraceListPrepare(p traceListPrepareRequest) error {
 	if p.SpaceID == "" || len(p.SpaceID) > 255 || len(p.AgentUUID) > 255 {
-		return fmt.Errorf("invalid prepared list scope")
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list scope")
 	}
 	if len(p.User) > 255 || len(p.AgentProduct) > 255 {
-		return fmt.Errorf("invalid prepared physical scope")
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared physical scope")
 	}
 	if !projectionContextPattern.MatchString(p.ProjectionContext) || p.From < 0 || p.To <= p.From || p.To > math.MaxInt64/1000000 || p.To-p.From > 31*24*60*60*1000 {
-		return fmt.Errorf("invalid prepared list context or time range")
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list context or time range")
 	}
 	if p.QuerySpec == nil {
-		return fmt.Errorf("invalid prepared list query_spec")
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list query_spec")
 	}
 	for _, key := range []string{"page", "limit", "space_id", "user", "agent_uuid", "agent_product", "from", "to", "projection_context"} {
 		if _, present := p.QuerySpec[key]; present {
-			return fmt.Errorf("invalid query_spec duplicate scope or pagination: %s", key)
+			return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid query_spec duplicate scope or pagination: %s", key)
 		}
 	}
 	raw, err := json.Marshal(p.QuerySpec)
 	if err != nil || len(raw) > 64<<10 {
-		return fmt.Errorf("invalid prepared list predicate size")
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list predicate size")
 	}
 	return nil
 }
@@ -131,67 +131,67 @@ var traceListMetadataKeys = func() map[string]bool {
 
 func validateTraceListPreparedRow(p traceListPreparedRow) error {
 	if !readModelTraceID.MatchString(p.TraceID) || p.SourceRevision < 1 || p.Matches && !p.Eligible {
-		return fmt.Errorf("invalid prepared list row identity or match")
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list row identity or match")
 	}
 	encoded, err := json.Marshal(p)
 	if err != nil || len(encoded) > traceListPreparedRowLimit {
-		return fmt.Errorf("invalid prepared list row size")
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list row size")
 	}
 	key, err := hex.DecodeString(p.SortKey)
 	if err != nil || len(key) > 2048 || p.Matches && len(key) == 0 {
-		return fmt.Errorf("invalid prepared list sort key")
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list sort key")
 	}
 	if p.Eligible {
 		row, err := tracePageJSON(string(p.Row))
 		if err != nil || row["trace_id"] != p.TraceID {
-			return fmt.Errorf("invalid prepared canonical identity")
+			return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared canonical identity")
 		}
 		for key, value := range row {
 			if strings.HasPrefix(key, "attributes.gen_ai.") && (key == "attributes.gen_ai.input.messages" || key == "attributes.gen_ai.output.messages" || key == "attributes.gen_ai.tool.call.arguments" || key == "attributes.gen_ai.tool.call.result") {
 				if value != nil {
-					return fmt.Errorf("invalid prepared list full IO")
+					return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list full IO")
 				}
 				continue
 			}
 			if !traceListMetadataKeys[key] {
-				return fmt.Errorf("invalid prepared list metadata field: %s", key)
+				return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list metadata field: %s", key)
 			}
 		}
 		preview, ok := row["ioPreview"].(map[string]any)
 		if !ok || preview["version"] != "native-trace-preview-v1" || preview["complete"] != true {
-			return fmt.Errorf("invalid prepared list preview")
+			return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list preview")
 		}
 		for _, key := range []string{"input", "output"} {
 			v, exists := preview[key]
 			if !exists {
-				return fmt.Errorf("invalid prepared preview text")
+				return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared preview text")
 			}
 			if v != nil {
 				text, ok := v.(string)
 				if !ok || utf8.RuneCountInString(text) > 1024 {
-					return fmt.Errorf("invalid prepared preview text")
+					return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared preview text")
 				}
 			}
 		}
 		for _, key := range []string{"inputTruncated", "outputTruncated"} {
 			if _, ok := preview[key].(bool); !ok {
-				return fmt.Errorf("invalid prepared preview truncation")
+				return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared preview truncation")
 			}
 		}
 		if root, ok := preview["rootObservationId"].(string); !ok || len(root) > 255 {
-			return fmt.Errorf("invalid prepared preview root")
+			return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared preview root")
 		}
 	} else if len(p.Row) > 0 && string(p.Row) != "{}" && string(p.Row) != "null" {
-		return fmt.Errorf("invalid ineligible prepared row")
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid ineligible prepared row")
 	}
 	for key, values := range p.Facets {
 		if key != "env" && key != "scene" && key != "username" && key != "tags" || len(values) > 1000 {
-			return fmt.Errorf("invalid prepared facet")
+			return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared facet")
 		}
 		seen := map[string]bool{}
 		for _, v := range values {
 			if v == "" || len(v) > 1024 || seen[v] {
-				return fmt.Errorf("invalid prepared facet value")
+				return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared facet value")
 			}
 			seen[v] = true
 		}
@@ -265,7 +265,7 @@ func (s *oceanBaseStore) traceListPrepare(ctx context.Context, org string, p tra
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	enabled, generation, err := ingest.LockProjectionMaintenance(ctx, tx, s.cfg.TablePrefix)
 	if err != nil {
 		return nil, err
@@ -376,7 +376,7 @@ func (s *oceanBaseStore) traceListWork(ctx context.Context, org, space, projecti
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	enabled, generation, err := ingest.LockProjectionMaintenance(ctx, tx, s.cfg.TablePrefix)
 	if err != nil {
 		return nil, err
@@ -439,13 +439,13 @@ func (s *oceanBaseStore) traceListWork(ctx context.Context, org, space, projecti
 }
 func (s *oceanBaseStore) traceListPublish(ctx context.Context, org string, p traceListPublishRequest) (any, error) {
 	if p.SpaceID == "" || len(p.SpaceID) > 255 || !projectionContextPattern.MatchString(p.QueryID) || p.LeaseToken == "" || len(p.LeaseToken) > 64 || p.MaintenanceGeneration < 1 || len(p.Rows) > 25 || len(p.Rows) == 0 && p.Failure == nil {
-		return nil, fmt.Errorf("invalid prepared publication")
+		return nil, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared publication")
 	}
 	if p.Failure != nil && (p.Failure.Code != 3035 && p.Failure.Code != 3036 || p.Failure.Reason == "" || len(p.Failure.Reason) > 255) {
-		return nil, fmt.Errorf("invalid prepared failure")
+		return nil, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared failure")
 	}
 	if p.Failure != nil && (!readModelTraceID.MatchString(p.Failure.TraceID) || p.Failure.SourceRevision < 1) {
-		return nil, fmt.Errorf("invalid prepared failure source")
+		return nil, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared failure source")
 	}
 	seen := map[string]bool{}
 	for _, row := range p.Rows {
@@ -453,7 +453,7 @@ func (s *oceanBaseStore) traceListPublish(ctx context.Context, org string, p tra
 			return nil, err
 		}
 		if seen[row.TraceID] {
-			return nil, fmt.Errorf("invalid duplicate prepared trace")
+			return nil, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid duplicate prepared trace")
 		}
 		seen[row.TraceID] = true
 	}
@@ -461,7 +461,7 @@ func (s *oceanBaseStore) traceListPublish(ctx context.Context, org string, p tra
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	enabled, generation, err := ingest.LockProjectionMaintenance(ctx, tx, s.cfg.TablePrefix)
 	if err != nil {
 		return nil, err
@@ -560,13 +560,13 @@ func (s *oceanBaseStore) traceListPublish(ctx context.Context, org string, p tra
 }
 func (s *oceanBaseStore) traceListPage(ctx context.Context, org, space, id string, page, limit int) (any, error) {
 	if space == "" || len(space) > 255 || !projectionContextPattern.MatchString(id) || page < 1 || page > 1000000 || limit < 1 || limit > 200 {
-		return nil, fmt.Errorf("invalid prepared list page")
+		return nil, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list page")
 	}
 	tx, err := s.beginReadModel(ctx, true)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	enabled, generation, err := ingest.ReadProjectionMaintenance(ctx, tx, s.cfg.TablePrefix)
 	if err != nil {
 		return nil, err
@@ -675,7 +675,7 @@ func (s *oceanBaseStore) traceListPage(ctx context.Context, org, space, id strin
 func (h *handler) traceListPreparedAction(r *http.Request, ctx context.Context, org, action string) (any, error) {
 	if action == "list-prepare" || action == "list-publish" {
 		if r.Method != http.MethodPost {
-			return nil, fmt.Errorf("invalid prepared list method")
+			return nil, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list method")
 		}
 		if action == "list-prepare" {
 			var p traceListPrepareRequest
@@ -691,7 +691,7 @@ func (h *handler) traceListPreparedAction(r *http.Request, ctx context.Context, 
 		return h.backend.traceListPublish(ctx, org, p)
 	}
 	if r.Method != http.MethodGet {
-		return nil, fmt.Errorf("invalid prepared list method")
+		return nil, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list method")
 	}
 	q := r.URL.Query()
 	allowed := map[string]bool{"space_id": true}
@@ -706,7 +706,7 @@ func (h *handler) traceListPreparedAction(r *http.Request, ctx context.Context, 
 	}
 	for k, v := range q {
 		if !allowed[k] || len(v) != 1 {
-			return nil, fmt.Errorf("invalid prepared list parameter: %s", k)
+			return nil, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list parameter: %s", k)
 		}
 	}
 	if action == "list-page" {
@@ -715,13 +715,13 @@ func (h *handler) traceListPreparedAction(r *http.Request, ctx context.Context, 
 		if q.Get("page") != "" {
 			page, err = strconv.Atoi(q.Get("page"))
 			if err != nil {
-				return nil, fmt.Errorf("invalid page")
+				return nil, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid page")
 			}
 		}
 		if q.Get("limit") != "" {
 			limit, err = strconv.Atoi(q.Get("limit"))
 			if err != nil {
-				return nil, fmt.Errorf("invalid limit")
+				return nil, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid limit")
 			}
 		}
 		return h.backend.traceListPage(ctx, org, q.Get("space_id"), q.Get("query_id"), page, limit)
@@ -731,7 +731,7 @@ func (h *handler) traceListPreparedAction(r *http.Request, ctx context.Context, 
 		limit, _ = strconv.Atoi(q.Get("limit"))
 	}
 	if q.Get("space_id") == "" || len(q.Get("space_id")) > 255 || !projectionContextPattern.MatchString(q.Get("projection_context")) || q.Get("worker_id") == "" || len(q.Get("worker_id")) > 255 || limit < 1 || limit > 25 {
-		return nil, fmt.Errorf("invalid prepared worker request")
+		return nil, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared worker request")
 	}
 	return h.backend.traceListWork(ctx, org, q.Get("space_id"), q.Get("projection_context"), q.Get("worker_id"), limit)
 }
@@ -864,7 +864,7 @@ func (s *oceanBaseStore) refreshTraceListManifest(ctx context.Context, tx *sql.T
 			return j, err
 		}
 		if j.Total != count {
-			return j, fmt.Errorf("prepared candidate manifest mismatch")
+			return j, errors.NewInternalf(errors.CodeInternal, "prepared candidate manifest mismatch")
 		}
 		if j.Prepared == j.Total {
 			j.State = "ready"

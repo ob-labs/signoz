@@ -4,7 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/SigNoz/signoz/pkg/types/authtypes"
+	"github.com/SigNoz/signoz/pkg/valuer"
 	"github.com/stretchr/testify/require"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -87,9 +91,9 @@ func TestPreparedPublishExpiredLeaseDoesNotWriteAnyRows(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
-func preparedJobRows(p traceListPrepareRequest, state string, generation int64, total, prepared int, bytes int64, expires int64) *sqlmock.Rows {
+func preparedJobRows(p traceListPrepareRequest, state string, total, prepared int, bytes int64, expires int64) *sqlmock.Rows {
 	raw, _ := json.Marshal(p)
-	return sqlmock.NewRows([]string{"request_json", "state", "reason", "failure_code", "generation", "total", "prepared", "bytes", "lease", "lease_until", "expires"}).AddRow(string(raw), state, "", 0, generation, total, prepared, bytes, "token", time.Now().Unix()+120, expires)
+	return sqlmock.NewRows([]string{"request_json", "state", "reason", "failure_code", "generation", "total", "prepared", "bytes", "lease", "lease_until", "expires"}).AddRow(string(raw), state, "", 0, 1, total, prepared, bytes, "token", time.Now().Unix()+120, expires)
 }
 func TestPreparedPageRevokesCompletedResultOnCandidateOrRevisionChange(t *testing.T) {
 	for _, scenario := range []string{"new-candidate", "revised-source"} {
@@ -100,7 +104,7 @@ func TestPreparedPageRevokesCompletedResultOnCandidateOrRevisionChange(t *testin
 			s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
 			mock.ExpectBegin()
 			expectProjectionMaintenance(mock, true, false)
-			mock.ExpectQuery("SELECT request_json,state,reason").WithArgs("org", "space", strings.Repeat("b", 64)).WillReturnRows(preparedJobRows(validPreparedRequest(), "ready", 1, 1, 1, 200, time.Now().Unix()+900))
+			mock.ExpectQuery("SELECT request_json,state,reason").WithArgs("org", "space", strings.Repeat("b", 64)).WillReturnRows(preparedJobRows(validPreparedRequest(), "ready", 1, 1, 200, time.Now().Unix()+900))
 			count := 1
 			if scenario == "new-candidate" {
 				count = 2
@@ -127,7 +131,7 @@ func TestPreparedPageExpiredJobIsTerminalWithoutReadingRows(t *testing.T) {
 	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
 	mock.ExpectBegin()
 	expectProjectionMaintenance(mock, true, false)
-	mock.ExpectQuery("SELECT request_json,state,reason").WillReturnRows(preparedJobRows(validPreparedRequest(), "preparing", 1, 100, 20, 1000, time.Now().Unix()-1))
+	mock.ExpectQuery("SELECT request_json,state,reason").WillReturnRows(preparedJobRows(validPreparedRequest(), "preparing", 100, 20, 1000, time.Now().Unix()-1))
 	mock.ExpectRollback()
 	result, err := s.traceListPage(context.Background(), "org", "space", strings.Repeat("b", 64), 1, 20)
 	require.NoError(t, err)
@@ -143,7 +147,7 @@ func TestPreparedPublishSourceRevisionChangedCannotPublish(t *testing.T) {
 	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
 	mock.ExpectBegin()
 	expectProjectionMaintenance(mock, true, true)
-	mock.ExpectQuery("SELECT request_json,state,reason").WillReturnRows(preparedJobRows(validPreparedRequest(), "preparing", 1, 1, 0, 0, time.Now().Unix()+900))
+	mock.ExpectQuery("SELECT request_json,state,reason").WillReturnRows(preparedJobRows(validPreparedRequest(), "preparing", 1, 0, 0, time.Now().Unix()+900))
 	mock.ExpectQuery("SELECT r.source_revision,r.prepared,s.source_revision").WithArgs("org", "space", strings.Repeat("b", 64), "abc").WillReturnRows(sqlmock.NewRows([]string{"revision", "prepared", "current"}).AddRow(1, false, 2))
 	mock.ExpectRollback()
 	result, err := s.traceListPublish(context.Background(), "org", traceListPublishRequest{SpaceID: "space", QueryID: strings.Repeat("b", 64), LeaseToken: "token", MaintenanceGeneration: 1, Rows: []traceListPreparedRow{validPreparedRow()}})
@@ -158,7 +162,7 @@ func TestPreparedPublishCacheLimitPersistsTerminalState(t *testing.T) {
 	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
 	mock.ExpectBegin()
 	expectProjectionMaintenance(mock, true, true)
-	mock.ExpectQuery("SELECT request_json,state,reason").WillReturnRows(preparedJobRows(validPreparedRequest(), "preparing", 1, 2, 1, 256<<20, time.Now().Unix()+900))
+	mock.ExpectQuery("SELECT request_json,state,reason").WillReturnRows(preparedJobRows(validPreparedRequest(), "preparing", 2, 1, 256<<20, time.Now().Unix()+900))
 	mock.ExpectQuery("SELECT r.source_revision,r.prepared,s.source_revision").WillReturnRows(sqlmock.NewRows([]string{"revision", "prepared", "current"}).AddRow(1, false, 1))
 	mock.ExpectExec("UPDATE `test_trace_list_jobs` SET state").WithArgs("failed", "preparation_cache_limit", 3036, 1, int64(256<<20), sqlmock.AnyArg(), sqlmock.AnyArg(), "org", "space", strings.Repeat("b", 64)).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
@@ -176,7 +180,7 @@ func TestPreparedPublishDuplicateCannotRenewIdleDeadline(t *testing.T) {
 	expiry := time.Now().Unix() + 300
 	mock.ExpectBegin()
 	expectProjectionMaintenance(mock, true, true)
-	mock.ExpectQuery("SELECT request_json,state,reason").WillReturnRows(preparedJobRows(validPreparedRequest(), "preparing", 1, 2, 1, 200, expiry))
+	mock.ExpectQuery("SELECT request_json,state,reason").WillReturnRows(preparedJobRows(validPreparedRequest(), "preparing", 2, 1, 200, expiry))
 	mock.ExpectQuery("SELECT r.source_revision,r.prepared,s.source_revision").WillReturnRows(sqlmock.NewRows([]string{"revision", "prepared", "current"}).AddRow(1, true, 1))
 	mock.ExpectExec("UPDATE `test_trace_list_jobs` SET state").WithArgs("preparing", "", 0, 1, int64(200), expiry, sqlmock.AnyArg(), "org", "space", strings.Repeat("b", 64)).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
@@ -258,7 +262,7 @@ func TestPreparedTerminalFailureRequiresAndChecksCandidateRevision(t *testing.T)
 	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
 	mock.ExpectBegin()
 	expectProjectionMaintenance(mock, true, true)
-	mock.ExpectQuery("SELECT request_json,state,reason").WillReturnRows(preparedJobRows(validPreparedRequest(), "preparing", 1, 1, 0, 0, time.Now().Unix()+900))
+	mock.ExpectQuery("SELECT request_json,state,reason").WillReturnRows(preparedJobRows(validPreparedRequest(), "preparing", 1, 0, 0, time.Now().Unix()+900))
 	mock.ExpectQuery("SELECT r.source_revision,s.source_revision").WithArgs("org", "space", request.QueryID, "abc").WillReturnRows(sqlmock.NewRows([]string{"manifest_revision", "current_revision"}).AddRow(2, 2))
 	mock.ExpectRollback()
 	response, err := s.traceListPublish(context.Background(), "org", request)
@@ -316,4 +320,27 @@ func TestPreparedWholeSpaceQueryKeepsOptionalAgentScopeDistinct(t *testing.T) {
 	whole.AgentUUID = ""
 	whole.SpaceID = ""
 	require.Error(t, validateTraceListPrepare(whole))
+}
+
+func TestPreparedRoutesKeepInvalidInputHTTPClassification(t *testing.T) {
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodPost, "list-prepare", `{"space_id":"","from":100,"to":200,"query_spec":{}}`},
+		{http.MethodGet, "list-page?space_id=space&query_id=invalid", ``},
+		{http.MethodGet, "list-work?space_id=space&projection_context=invalid&worker_id=worker", ``},
+		{http.MethodPost, "list-publish", `{"space_id":"space","query_id":"` + strings.Repeat("b", 64) + `","lease_token":"token","maintenance_generation":1,"rows":[],"failure":{"code":3035,"reason":"invalid_source"}}`},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			h := &handler{backend: &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}, cfg: config{Enabled: true, QueryTimeout: time.Second}}
+			request := httptest.NewRequest(tc.method, "/api/v1/ai-vision/traces/read-model/"+tc.path, strings.NewReader(tc.body))
+			request = request.WithContext(authtypes.NewContextWithClaims(request.Context(), authtypes.Claims{OrgID: valuer.GenerateUUID().StringValue()}))
+			response := httptest.NewRecorder()
+			h.ReadModel(response, request)
+			require.Equal(t, http.StatusBadRequest, response.Code)
+			require.Contains(t, response.Body.String(), "invalid")
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
 }
