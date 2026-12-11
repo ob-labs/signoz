@@ -1,0 +1,16 @@
+pkg/modules/aivision/codex_dashboard.go
+  h_84b25c2fba2fa1 186,348-380,428
+pkg/modules/aivision/codex_dashboard_integration_test.go
+  h_84b25c2fba2fa1 1-104
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8f26a59a28440d96159347da84491c673c129ee2",
+  "prompts": {},
+  "humans": {
+    "h_84b25c2fba2fa1": {
+      "author": "chuixue <2960494764@qq.com>"
+    }
+  }
+}

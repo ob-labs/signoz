@@ -1,0 +1,26 @@
+pkg/modules/aivision/native.go
+  s_68f3f4759d36d1::t_7ea18a41eff6e2 96-97,150,226-228,230-242,244,246
+  s_68f3f4759d36d1::t_86b99021c58c3a 247-253
+  s_68f3f4759d36d1::t_27fbdce91cc0d7 8,175,229,243,245,269,456-460,464
+pkg/modules/aivision/module_test.go
+  s_68f3f4759d36d1::t_c26909285fa694 44,48-49,58-60,92,98-101
+pkg/modules/aivision/trace_page_integration_test.go
+  s_68f3f4759d36d1::t_86b99021c58c3a 185,211
+  s_68f3f4759d36d1::t_9b82ab6db45f3e 169-184,186-210,212-223
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "09d40668de6f553a5e7a7ff2dce49adf64ae9f25",
+  "prompts": {},
+  "sessions": {
+    "s_68f3f4759d36d1": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a12f42-b296-7130-a6e5-0708f49272de",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "chuixue <2960494764@qq.com>"
+    }
+  }
+}

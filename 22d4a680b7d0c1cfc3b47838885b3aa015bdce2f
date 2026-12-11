@@ -1,0 +1,36 @@
+pkg/modules/aivision/native.go
+  s_68f3f4759d36d1::t_8a4bebbdb0c1b6 384-385,432-433
+  s_68f3f4759d36d1::t_c00f05bcb2f9eb 94,97-99
+  s_68f3f4759d36d1::t_6fadd0d2d0699c 154,171-175,177
+  s_68f3f4759d36d1::t_d98d6f226e8a63 182-185
+  s_68f3f4759d36d1::t_e7ea5df88a0a11 100-102,106,108,119,144-153,157-158,161-167,186-187,202,209-224,315
+  s_68f3f4759d36d1::t_bde970b47464dc 14-15,76-77,316-320,334,362-378,380-383,386-392,395-397,399-415,419-422,424-431,439,441-442
+  s_68f3f4759d36d1::t_62a9de1ae789c7 155,160,169-170,178-179,188-196,199,204,434-437
+pkg/modules/aivision/module_test.go
+  s_68f3f4759d36d1::t_cf6a19c21e7c04 264
+  s_68f3f4759d36d1::t_d98d6f226e8a63 263
+  s_68f3f4759d36d1::t_0d3b31459ad78a 7,71,73,129-180,183,303,307,316-317,329
+  s_68f3f4759d36d1::t_5e0e271a4d3591 181-182,184,240-242,246,248-253,255-262,265-268,273-277,280-283,289-302,304-306,308-315,318-328,330
+pkg/modules/aivision/module.go
+  s_68f3f4759d36d1::t_4d5a8d8d67dacc 76-100
+pkg/querier/consume.go
+  s_68f3f4759d36d1::t_a0983f820f336e 518-531,544,573-575,577
+pkg/modules/aivision/trace_page_integration_test.go
+  s_68f3f4759d36d1::t_571bf09067e362 169-201
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "22d4a680b7d0c1cfc3b47838885b3aa015bdce2f",
+  "prompts": {},
+  "sessions": {
+    "s_68f3f4759d36d1": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a12f42-b296-7130-a6e5-0708f49272de",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "chuixue <2960494764@qq.com>"
+    }
+  }
+}
