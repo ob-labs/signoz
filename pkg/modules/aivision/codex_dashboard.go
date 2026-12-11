@@ -183,15 +183,7 @@ GROUP BY time, model ORDER BY time ASC, model ASC`
 
 	case "codex.models.token_timeseries":
 		step := dashboardStepMS(request.Params, request.To-request.From)
-		statement.SQL = `SELECT
-` + dashboardBucketSQL() + ` AS time,
-` + model + ` AS model,
-` + logTokenTotalSQL("input_token_count") + ` AS input_tokens,
-` + logTokenTotalSQL("output_token_count") + ` AS output_tokens
-FROM ` + table + ` WHERE ` + where + `
-AND ` + eventName + ` = 'codex.sse_event'
-AND ` + eventKind + ` = 'response.completed'
-GROUP BY time, model ORDER BY time ASC, model ASC`
+		statement.SQL = codexModelTokenTimeseriesSQL(table, where)
 		statement.Args = prependDashboardStep(args, step)
 		statement.Columns = timeSeriesColumns(
 			dashboardColumn{Key: "model", Type: "string"},
@@ -353,6 +345,46 @@ GROUP BY model ORDER BY total_tokens DESC`
 	return statement, true, nil
 }
 
+// AI Vision emits companion request and completion events with the same trace
+// ID, span ID, and timestamp. Pair only unambiguous matches in the same source
+// scope. Other rows keep their own log IDs so legacy events remain countable.
+func codexModelTokenTimeseriesSQL(table, where string) string {
+	isRequest := codexAPIRequestSQL()
+	isCompletion := codexEventNameSQL() + ` = 'codex.sse_event' AND ` + logTextAttributeSQL("event.kind") + ` = 'response.completed'`
+	callIdentity := `timestamp, BINARY trace_id, BINARY span_id, BINARY user_id, BINARY agent_product`
+	return `SELECT
+` + dashboardBucketSQL() + ` AS time, model,
+COALESCE(SUM(input_tokens), 0) AS input_tokens,
+COALESCE(SUM(output_tokens), 0) AS output_tokens
+FROM (
+  SELECT timestamp,
+    COALESCE(MAX(CASE WHEN is_request THEN model END), MAX(model), 'unknown') AS model,
+    COALESCE(MAX(CASE WHEN is_request THEN input_tokens END), MAX(input_tokens)) AS input_tokens,
+    COALESCE(MAX(CASE WHEN is_request THEN output_tokens END), MAX(output_tokens)) AS output_tokens
+  FROM (
+    SELECT events.*,
+      COUNT(*) OVER (PARTITION BY ` + callIdentity + `) AS event_count,
+      SUM(is_request) OVER (PARTITION BY ` + callIdentity + `) AS request_count
+    FROM (
+      SELECT timestamp, trace_id, span_id, log_id, user_id, agent_product,
+        ` + isRequest + ` AS is_request,
+        NULLIF(` + codexModelSQL() + `, 'unknown') AS model,
+        ` + codexOptionalTokenCountSQL("input_token_count") + ` AS input_tokens,
+        ` + codexOptionalTokenCountSQL("output_token_count") + ` AS output_tokens
+      FROM ` + table + ` WHERE ` + where + ` AND (` + isRequest + ` OR (` + isCompletion + `))
+    ) events
+  ) candidates
+  GROUP BY ` + callIdentity + `,
+    CASE WHEN trace_id <> '' AND span_id <> '' AND event_count = 2 AND request_count = 1
+      THEN '' ELSE BINARY log_id END
+) calls
+GROUP BY time, model ORDER BY time ASC, model ASC`
+}
+
+func codexOptionalTokenCountSQL(key string) string {
+	return `CAST(NULLIF(NULLIF(` + logTextAttributeSQL(key) + `, ''), 'null') AS DECIMAL(38,9))`
+}
+
 func dashboardBucketSQL() string {
 	return "(((timestamp DIV 1000000) DIV ?) * ?)"
 }
@@ -400,8 +432,7 @@ func codexEventNameSQL() string {
 	return `COALESCE(NULLIF(event_name, ''), NULLIF(` + logTextAttributeSQL("event.name") + `, ''), '')`
 }
 
-// Codex uses HTTP or WebSocket transport. Both are request attempts; token
-// usage is reported separately on response.completed events, not these rows.
+// Codex reports request attempts over both HTTP and WebSocket transports.
 func codexAPIRequestSQL() string {
 	return codexEventNameSQL() + ` IN ('codex.api_request', 'codex.websocket_request')`
 }
