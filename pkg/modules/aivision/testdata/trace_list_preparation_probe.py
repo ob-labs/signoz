@@ -61,6 +61,37 @@ if mode == 'worker':
     print(json.dumps({'phase': 'background-preparation', **totals, 'seconds': round(time.perf_counter()-at, 3), 'workerPeakRssMiB': peak_mib()}), flush=True)
     raise SystemExit(0)
 
+if mode == 'managed':
+    from threading import Event
+    from apps.core.trace_query.signoz.managed_projection import ManagedProjector, ProjectionTarget
+
+    target = ProjectionTarget('integration', 'scope', worker_client, [])
+    worker, stopped = ManagedProjector(), Event()
+    publish = worker_client.post
+    batches = []
+
+    def observed_publish(path, *, payload, **kwargs):
+        receipt = publish(path, payload=payload, **kwargs)
+        if path.endswith('/list-publish'):
+            assert receipt.get('published') and receipt['state'] != 'failed', receipt
+            batches.append(len(payload['rows']))
+            if receipt['state'] == 'ready':
+                stopped.set()
+        return receipt
+
+    worker_client.post = observed_publish
+    at = time.perf_counter()
+    with patch('apps.core.trace_query.signoz.managed_projection.discover_targets', return_value=[target]):
+        for cycle in range(1, 87):
+            assert worker.iteration()[0]['state'] == 'ready'
+            worker.wait_for_next_iteration(stopped, 2)
+            if stopped.is_set():
+                break
+    assert stopped.is_set() and sum(batches) == extra + 43 and cycle < len(batches), (cycle, batches)
+    print(json.dumps({'phase': 'managed-worker', 'cycles': cycle, 'batches': len(batches),
+        'published': sum(batches), 'seconds': round(time.perf_counter()-at, 4), 'workerPeakRssMiB': peak_mib()}), flush=True)
+    raise SystemExit(0)
+
 if mode == 'project':
     from apps.core.trace_query.signoz.read_model_projection import project_batch
     at = time.perf_counter()
@@ -85,8 +116,6 @@ config = {'endpoint': endpoint, 'agent_product_filter': 'OpenCode', 'api_key': '
 source = (Path.cwd().parent/'vfe/src/components/traces-otel/types.ts').read_text()
 field_block = re.search(r'export const TRACE_LIST_FIELDS = \[(.*?)\]', source, re.S)
 fields = re.findall(r'"([^"]+)"', field_block.group(1))
-if 'ioPreview' not in fields:
-    fields.append('ioPreview')
 params = {'from': start, 'to': start+60000, 'agent_uuid': 'agent', 'agent_product': 'OpenCode',
           'fields': fields, 'orderBy': 'start_time_unix_nano.desc', 'limit': 20}
 measurements = []

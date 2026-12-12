@@ -53,19 +53,15 @@ def _cases(extra):
             condition('status_code', '=', 1), condition('duration_ms', '>=', 2000),
             condition('span_count', '>=', 1), condition('total_tokens', '>=', 100)]},
             lambda i: i % 4 == 1 and i % 5 != 0 and i % 3 != 0 and 12 + 10 * (i % 10) >= 100),
-        # Scene is currently hidden from the picker, but restored URL/state can
-        # still send this any-observation predicate. Its cold raw read is the
-        # current contract, not a claim of indexed metadata-only evaluation.
-        case('restored-scene-filter', 'prepared_summary', {'tags': ['cohort-odd'], 'filters': [
-            condition('resource.attributes.ant.agent.scene', '=', 'batch')]}, lambda i: i % 2 == 1,
-            cold_sources='positive', source_reason='any-observation scene; restored URL/state only'),
-        case('restored-scene-full-combination', 'prepared_summary', {'tags': ['cohort-odd'], 'filters': [
+        # Restored scene equality has the same all-observation index as the shortcut.
+        case('restored-scene-filter', 'read_model', {'tags': ['cohort-odd'], 'filters': [
+            condition('resource.attributes.ant.agent.scene', '=', 'batch')]}, lambda i: i % 2 == 1),
+        case('restored-scene-full-combination', 'read_model', {'tags': ['cohort-odd'], 'filters': [
             condition('environment', '=', 'staging'), condition('userId', '=', 'wide-user-1'),
             condition('resource.attributes.ant.agent.scene', '=', 'batch'),
             condition('status_code', '=', 1), condition('duration_ms', '>=', 2000),
             condition('span_count', '>=', 1), condition('total_tokens', '>=', 100)]},
-            lambda i: i % 4 == 1 and i % 5 != 0 and i % 3 != 0 and 12 + 10 * (i % 10) >= 100,
-            cold_sources='positive', source_reason='any-observation scene; restored URL/state only'),
+            lambda i: i % 4 == 1 and i % 5 != 0 and i % 3 != 0 and 12 + 10 * (i % 10) >= 100),
         # Public lower bounds below 100 are rejected before storage. An upper
         # bound exercises valid low-Token predicates outside the indexed path.
         case('low-token-upper-bound-50', 'prepared_summary', {'username': 'wide-user-2',
@@ -91,7 +87,7 @@ def _cases(extra):
              cold_sources='positive'),
         case('any-observation-model-1', 'prepared_summary', {'filters': [
             condition('attributes.gen_ai.request.model', '=', 'wide-model-1')]}, lambda i: i % 3 == 1,
-             cold_sources='observe'),
+             cold_sources='positive'),
         case('content-no-hit', 'prepared_summary',
              {'searchType': 'input', 'keyword': 'WIDE_NEEDLE_NEVER_MATCH'}, lambda i: False,
              cold_sources='positive'),
@@ -233,11 +229,14 @@ def run_filter_matrix(*, provider, space, config, params, ready, call, run_backg
         if case['cold_sources'] == 'zero':
             assert _source_calls(cold_delta) == 0, ('metadata-only preparation read raw source', case['name'], cold_delta)
         elif case['cold_sources'] == 'positive':
-            # Full-content cases need the 20 MiB root; restored scene predicates
-            # retain the existing any-observation source verification contract.
-            assert _source_calls(cold_delta) > 0, ('expected source verification did not occur', case['name'], cold_delta)
+            # Jumbo IO, missing model values and multi-span model predicates need verification.
+            assert 0 < _source_calls(cold_delta) < 100, (case['name'], cold_delta)
+        if error:
+            publications = cold_delta['worker']['/api/v1/ai-vision/traces/read-model/list-publish']
+            assert publications == math.ceil((extra + 43) / 25), (case['name'], cold_delta)
 
-        if case['mode'] == 'read_model':
+        # The baseline adapter declines typed scenes. Keep the original eight pairs.
+        if case['mode'] == 'read_model' and not case['name'].startswith('restored-scene-'):
             typed_query = TraceListQuery(space, None, query)
             client, actual_config = provider._context(typed_query)
             assert actual_config == config
@@ -293,12 +292,29 @@ def run_filter_matrix(*, provider, space, config, params, ready, call, run_backg
                 paged = {**query, 'page': page, 'limit': limit}
                 for _ in range(3):
                     _check(call(paged), paged, case, extra)
-                samples = []
-                for _ in range(30):
+                samples, controls = [], []
+                compare = limit == 20 and page == 1
+
+                def unfiltered():
+                    value, sample, error = measure(lambda: call(params))
+                    assert error is None and value['meta']['queryMode'] == 'read_model'
+                    assert value['meta']['totalItems'] == 42 + extra and len(value['data']) == 20
+                    controls.append(sample)
+
+                for pair in range(30):
+                    if compare and pair % 2 == 0:
+                        unfiltered()
                     value, sample, error = measure(lambda: call(paged))
                     assert error is None, (case['name'], error)
                     _check(value, paged, case, extra)
                     samples.append(sample)
+                    if compare and pair % 2:
+                        unfiltered()
+                if compare:
+                    deltas = [s['seconds'] - c['seconds'] for s, c in zip(samples, controls)]
+                    print(json.dumps({'phase': 'filter-control', 'filter': case['name'],
+                        'unfiltered': _stats(controls), 'filtered': _stats(samples),
+                        'medianPairedDeltaSeconds': round(statistics.median(deltas), 6)}), flush=True)
                 print(json.dumps({'phase': 'filter-public-page', 'filter': case['name'], 'mode': case['mode'],
                     'count': len(case['indices']), 'page': page, 'limit': limit, **_stats(samples),
                     'foregroundPeakRssMiB': peak_mib()}), flush=True)
@@ -308,3 +324,20 @@ def run_filter_matrix(*, provider, space, config, params, ready, call, run_backg
         assert not warm_delta['worker'], (case['name'], warm_delta)
         print(json.dumps({'phase': 'filter-warm-source-proof', 'filter': case['name'],
             'mode': case['mode'], 'workerSourceCalls': 0, 'requestDeltas': warm_delta}), flush=True)
+
+    # Run one distinct cold keyword conjunction through the production scheduler.
+    managed = {'name': 'managed-io-conjunction', 'mode': 'prepared_summary',
+               'indices': [i for i in reversed(range(extra)) if i % 7 == 1 and i % 11 == 0]}
+    query = {**params, 'page': 1, 'limit': 20, 'searchType': 'output',
+             'keyword': 'wide-output-special', 'input_keyword': 'WIDE_NEEDLE_GROUP_1'}
+    before = _counts(endpoint)
+    at = time.perf_counter()
+    _, first, _ = measure(lambda: call(query))
+    assert first['code'] == 3039, first
+    run_background('managed')
+    _check(call(query), query, managed, extra)
+    delta = _delta(_counts(endpoint), before)
+    _assert_foreground_summary_only(delta)
+    assert 0 < _source_calls(delta) < 100, delta
+    print(json.dumps({'phase': 'managed-first-page', 'seconds': round(time.perf_counter()-at, 4),
+        'matches': len(managed['indices']), 'requestDeltas': delta}), flush=True)
