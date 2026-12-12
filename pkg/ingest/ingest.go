@@ -177,6 +177,9 @@ func initializeProjectionSummaries(ctx context.Context, db *sql.DB, cfg Config) 
 	if cfg.ProjectionMaintenanceManaged {
 		return nil
 	}
+	if err := InitializeTraceListPreparationSchema(ctx, db, cfg.TablePrefix); err != nil {
+		return err
+	}
 	return InitializeTraceProjectionSummaries(ctx, db, cfg.TablePrefix)
 }
 

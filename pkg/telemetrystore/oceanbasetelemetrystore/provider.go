@@ -114,7 +114,8 @@ func initializeProjectionModels(ctx context.Context, db *sql.DB, prefix string) 
 	// OceanBase 4.4+ uses grouping sets; recognized seekdb 1.4+ uses a compatible
 	// grouping-axis query over the same optional typed storage. Older/unknown
 	// engines retain the complete metrics-window contract.
-	statisticsErr := ingest.InitializeTraceStatistics(ctx, db, prefix)
+	preparedErr := ingest.InitializeTraceListPreparationSchema(ctx, db, prefix)
+	statisticsErr := stderrors.Join(preparedErr, ingest.InitializeTraceStatistics(ctx, db, prefix))
 	// Restore compact summaries even when optional statistics inspection fails.
 	// Content failure retains coverage over compact metadata and a pending retry;
 	// it must not block already-supported statistics or canonical list pages.

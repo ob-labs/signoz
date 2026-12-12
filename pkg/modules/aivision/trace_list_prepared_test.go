@@ -1,0 +1,727 @@
+package aivision
+
+import (
+	"context"
+	"database/sql/driver"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/SigNoz/signoz/pkg/ingest"
+	"github.com/SigNoz/signoz/pkg/types/authtypes"
+	"github.com/SigNoz/signoz/pkg/valuer"
+	"github.com/stretchr/testify/require"
+)
+
+func validPreparedRequest() traceListPrepareRequest {
+	return traceListPrepareRequest{SpaceID: "space", User: "owner", AgentProduct: "product", AgentUUID: "agent", From: 100, To: 200, ProjectionContext: strings.Repeat("a", 64), QuerySpec: map[string]any{"orderBy": "total_tokens.desc", "fields": "metadata"}}
+}
+func TestPreparedQueryIdentityBindsScopeAndPredicatesButRejectsPagination(t *testing.T) {
+	p := validPreparedRequest()
+	require.NoError(t, validateTraceListPrepare(p))
+	id, err := traceListQueryID(p)
+	require.NoError(t, err)
+	other := validPreparedRequest()
+	other.User = "another"
+	otherID, _ := traceListQueryID(other)
+	require.NotEqual(t, id, otherID)
+	other = validPreparedRequest()
+	other.QuerySpec["keyword"] = "private"
+	otherID, _ = traceListQueryID(other)
+	require.NotEqual(t, id, otherID)
+	p.QuerySpec["page"] = 2
+	require.Error(t, validateTraceListPrepare(p))
+	p = validPreparedRequest()
+	p.To = p.From + 32*24*60*60*1000
+	require.Error(t, validateTraceListPrepare(p))
+}
+func validPreparedRow() traceListPreparedRow {
+	return traceListPreparedRow{TraceID: "abc", SourceRevision: 1, Eligible: true, Matches: true, SortKey: "006162630000", Row: json.RawMessage(`{"trace_id":"abc","ioPreview":{"version":"native-trace-preview-v1","complete":true,"input":"preview","output":null,"inputTruncated":true,"outputTruncated":false,"rootObservationId":"a"}}`), Facets: map[string][]string{"env": {"prod"}, "scene": {}, "username": {}, "tags": {"tag"}}}
+}
+func TestPreparedPublicationRejectsFullBodiesAndUnboundedMetadata(t *testing.T) {
+	require.NoError(t, validateTraceListPreparedRow(validPreparedRow()))
+	for _, raw := range []string{`{"trace_id":"abc","spans":[]}`, `{"trace_id":"abc","attributes.gen_ai.input.messages":"full body"}`, `{"trace_id":"another"}`} {
+		p := validPreparedRow()
+		p.Row = json.RawMessage(raw)
+		require.Error(t, validateTraceListPreparedRow(p))
+	}
+	p := validPreparedRow()
+	p.Row = json.RawMessage(`{"trace_id":"abc","name":"` + strings.Repeat("x", 65536) + `"}`)
+	require.Error(t, validateTraceListPreparedRow(p))
+	p = validPreparedRow()
+	p.Eligible = false
+	require.Error(t, validateTraceListPreparedRow(p))
+	p = validPreparedRow()
+	p.SortKey = "not-hex"
+	require.Error(t, validateTraceListPreparedRow(p))
+	p = validPreparedRow()
+	p.Facets["tags"] = []string{"same", "same"}
+	require.Error(t, validateTraceListPreparedRow(p))
+}
+func TestPreparedPageCannotReadAnotherOrganizationJob(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+	mock.ExpectBegin()
+	expectProjectionMaintenance(mock, true, false)
+	mock.ExpectQuery("SELECT request_json,state,reason").WithArgs("other-org", "space", strings.Repeat("b", 64)).WillReturnRows(sqlmock.NewRows([]string{"request_json", "state", "reason", "failure_code", "generation", "total", "prepared", "bytes", "lease", "lease_until", "expires"}))
+	mock.ExpectRollback()
+	got, err := s.traceListPage(context.Background(), "other-org", "space", strings.Repeat("b", 64), 1, 20)
+	require.NoError(t, err)
+	require.Equal(t, readModelUnsupported("preparation_not_found"), got)
+	require.NotContains(t, got.(map[string]any), "data")
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+func TestPreparedPublishExpiredLeaseDoesNotWriteAnyRows(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+	p := validPreparedRequest()
+	raw, _ := json.Marshal(p)
+	mock.ExpectBegin()
+	expectProjectionMaintenance(mock, true, true)
+	mock.ExpectQuery("SELECT request_json,state,reason").WithArgs("org", "space", strings.Repeat("b", 64)).WillReturnRows(sqlmock.NewRows([]string{"request_json", "state", "reason", "failure_code", "generation", "total", "prepared", "bytes", "lease", "lease_until", "expires"}).AddRow(string(raw), "preparing", "", 0, 1, 1, 0, 0, "token", time.Now().Unix()-1, time.Now().Unix()+900))
+	mock.ExpectRollback()
+	got, err := s.traceListPublish(context.Background(), "org", traceListPublishRequest{SpaceID: "space", QueryID: strings.Repeat("b", 64), LeaseToken: "token", MaintenanceGeneration: 1, Rows: []traceListPreparedRow{validPreparedRow()}})
+	require.NoError(t, err)
+	require.Equal(t, readModelUnsupported("preparation_lease_expired"), got)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func preparedJobRows(p traceListPrepareRequest, state string, total, prepared int, bytes int64, expires int64) *sqlmock.Rows {
+	raw, _ := json.Marshal(p)
+	return sqlmock.NewRows([]string{"request_json", "state", "reason", "failure_code", "generation", "total", "prepared", "bytes", "lease", "lease_until", "expires"}).AddRow(string(raw), state, "", 0, 1, total, prepared, bytes, "token", time.Now().Unix()+120, expires)
+}
+func TestPreparedPageRevokesCompletedResultOnCandidateOrRevisionChange(t *testing.T) {
+	for _, scenario := range []string{"new-candidate", "revised-source"} {
+		t.Run(scenario, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+			mock.ExpectBegin()
+			expectProjectionMaintenance(mock, true, false)
+			mock.ExpectQuery("SELECT request_json,state,reason").WithArgs("org", "space", strings.Repeat("b", 64)).WillReturnRows(preparedJobRows(validPreparedRequest(), "ready", 1, 1, 200, time.Now().Unix()+900))
+			count := 1
+			if scenario == "new-candidate" {
+				count = 2
+			}
+			mock.ExpectQuery("SELECT COUNT\\(\\*\\) FROM `test_trace_sources`").WithArgs("org", "space", int64(200000000), int64(100000000), "owner", "product").WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(count))
+			if scenario == "revised-source" {
+				mock.ExpectQuery("SELECT COUNT\\(\\*\\) FROM `test_trace_list_rows`").WillReturnRows(sqlmock.NewRows([]string{"changed"}).AddRow(1))
+			}
+			mock.ExpectRollback()
+			result, err := s.traceListPage(context.Background(), "org", "space", strings.Repeat("b", 64), 1, 20)
+			require.NoError(t, err)
+			response := result.(map[string]any)
+			require.Equal(t, "preparing", response["state"])
+			require.Equal(t, "source_revision_changed", response["reason"])
+			require.NotContains(t, response, "data")
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+func TestPreparedPageExpiredJobIsTerminalWithoutReadingRows(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+	mock.ExpectBegin()
+	expectProjectionMaintenance(mock, true, false)
+	mock.ExpectQuery("SELECT request_json,state,reason").WillReturnRows(preparedJobRows(validPreparedRequest(), "preparing", 100, 20, 1000, time.Now().Unix()-1))
+	mock.ExpectRollback()
+	result, err := s.traceListPage(context.Background(), "org", "space", strings.Repeat("b", 64), 1, 20)
+	require.NoError(t, err)
+	response := result.(map[string]any)
+	require.Equal(t, "failed", response["state"])
+	require.Equal(t, 3036, response["failureCode"])
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+func TestPreparedPublishSourceRevisionChangedCannotPublish(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+	mock.ExpectBegin()
+	expectProjectionMaintenance(mock, true, true)
+	mock.ExpectQuery("SELECT request_json,state,reason").WillReturnRows(preparedJobRows(validPreparedRequest(), "preparing", 1, 0, 0, time.Now().Unix()+900))
+	mock.ExpectQuery("SELECT r.trace_id,r.source_revision,r.prepared,s.source_revision").WithArgs("org", "space", strings.Repeat("b", 64), "abc").WillReturnRows(sqlmock.NewRows([]string{"trace_id", "revision", "prepared", "current"}).AddRow("abc", 1, false, 2))
+	mock.ExpectRollback()
+	result, err := s.traceListPublish(context.Background(), "org", traceListPublishRequest{SpaceID: "space", QueryID: strings.Repeat("b", 64), LeaseToken: "token", MaintenanceGeneration: 1, Rows: []traceListPreparedRow{validPreparedRow()}})
+	require.NoError(t, err)
+	require.Equal(t, readModelUnsupported("source_revision_changed"), result)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+func TestPreparedPublishCacheLimitPersistsTerminalState(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+	mock.ExpectBegin()
+	expectProjectionMaintenance(mock, true, true)
+	mock.ExpectQuery("SELECT request_json,state,reason").WillReturnRows(preparedJobRows(validPreparedRequest(), "preparing", 2, 1, 256<<20, time.Now().Unix()+900))
+	mock.ExpectQuery("SELECT r.trace_id,r.source_revision,r.prepared,s.source_revision").WillReturnRows(sqlmock.NewRows([]string{"trace_id", "revision", "prepared", "current"}).AddRow("abc", 1, false, 1))
+	mock.ExpectExec("UPDATE `test_trace_list_jobs` SET state").WithArgs("failed", "preparation_cache_limit", 3036, 1, int64(256<<20), sqlmock.AnyArg(), sqlmock.AnyArg(), "org", "space", strings.Repeat("b", 64)).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	result, err := s.traceListPublish(context.Background(), "org", traceListPublishRequest{SpaceID: "space", QueryID: strings.Repeat("b", 64), LeaseToken: "token", MaintenanceGeneration: 1, Rows: []traceListPreparedRow{validPreparedRow()}})
+	require.NoError(t, err)
+	require.Equal(t, "failed", result.(map[string]any)["state"])
+	require.Equal(t, 3036, result.(map[string]any)["failureCode"])
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+func TestPreparedPublishDuplicateCannotRenewIdleDeadline(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+	expiry := time.Now().Unix() + 300
+	mock.ExpectBegin()
+	expectProjectionMaintenance(mock, true, true)
+	mock.ExpectQuery("SELECT request_json,state,reason").WillReturnRows(preparedJobRows(validPreparedRequest(), "preparing", 2, 1, 200, expiry))
+	mock.ExpectQuery("SELECT r.trace_id,r.source_revision,r.prepared,s.source_revision").WillReturnRows(sqlmock.NewRows([]string{"trace_id", "revision", "prepared", "current"}).AddRow("abc", 1, true, 1))
+	mock.ExpectExec("UPDATE `test_trace_list_jobs` SET state").WithArgs("preparing", "", 0, 1, int64(200), expiry, sqlmock.AnyArg(), "org", "space", strings.Repeat("b", 64)).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	result, err := s.traceListPublish(context.Background(), "org", traceListPublishRequest{SpaceID: "space", QueryID: strings.Repeat("b", 64), LeaseToken: "token", MaintenanceGeneration: 1, Rows: []traceListPreparedRow{validPreparedRow()}})
+	require.NoError(t, err)
+	require.Equal(t, true, result.(map[string]any)["published"])
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+func TestPreparedReuseRejectsLargeContentBeforeSelectingIt(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+	p := validPreparedRequest()
+	p.QuerySpec["keyword"] = "needle"
+	p.QuerySpec["searchType"] = "input"
+	mock.ExpectBegin()
+	expectProjectionSummaryCapability(mock)
+	mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WithArgs("test_trace_projections", ingest.TraceProjectionRowKeysColumn).
+		WillReturnRows(sqlmock.NewRows([]string{"kind", "extra", "expression"}))
+	mock.ExpectQuery("SELECT p.trace_id,OCTET_LENGTH.*p.content_json_v1").WithArgs("org", "space", p.ProjectionContext, "owner", "product", int64(100000000), int64(200000000), "abc", int64(1)).WillReturnRows(sqlmock.NewRows([]string{"trace_id", "size"}).AddRow("abc", 3<<20))
+	mock.ExpectRollback()
+	tx, err := s.beginReadModel(context.Background(), false)
+	require.NoError(t, err)
+	rows := []map[string]any{{"trace_id": "abc", "source_revision": int64(1)}}
+	require.NoError(t, s.traceListReuseProjections(context.Background(), tx, "org", p, rows, 16<<20))
+	require.NotContains(t, rows[0], "projection")
+	require.NoError(t, tx.Rollback())
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestPreparedBusinessSpaceOmitsPhysicalOwnerPredicate(t *testing.T) {
+	p := validPreparedRequest()
+	p.User = ""
+	p.AgentProduct = ""
+	require.NoError(t, validateTraceListPrepare(p))
+	where, args := traceListCandidateWhere("org", p)
+	require.NotContains(t, where, "s.user_id=")
+	require.NotContains(t, where, "s.agent_product=")
+	require.Equal(t, []any{"org", "space", int64(200000000), int64(100000000)}, args)
+	p.AgentProduct = "product"
+	where, args = traceListCandidateWhere("org", p)
+	require.NotContains(t, where, "s.user_id=")
+	require.Contains(t, where, "s.agent_product=")
+	require.Equal(t, "product", args[len(args)-1])
+}
+
+func TestPreparedManifestRefreshRetainsUnchangedCompletedRows(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+	j := traceListJob{Request: validPreparedRequest(), State: "failed", Reason: "old_source_failure", Generation: 1, Total: 3, Prepared: 3, Bytes: 600, Lease: "token", LeaseUntil: time.Now().Unix() + 120, Expires: time.Now().Unix() + 900}
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT COUNT\\(\\*\\) FROM `test_trace_sources`").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(3))
+	mock.ExpectExec("DELETE r FROM `test_trace_list_rows` r LEFT JOIN `test_trace_sources` s.*source_revision<>r.source_revision").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("INSERT IGNORE INTO `test_trace_list_rows`").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery("SELECT COUNT\\(\\*\\),COALESCE\\(SUM\\(prepared\\),0\\),COALESCE\\(SUM\\(encoded_bytes\\),0\\)").WillReturnRows(sqlmock.NewRows([]string{"total", "prepared", "bytes"}).AddRow(3, 2, 400))
+	mock.ExpectExec("UPDATE `test_trace_list_jobs` SET state").WithArgs("preparing", "", 0, int64(1), 3, 2, int64(400), sqlmock.AnyArg(), "org", "space", strings.Repeat("b", 64)).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectRollback()
+	tx, err := s.beginReadModel(context.Background(), false)
+	require.NoError(t, err)
+	updated, err := s.refreshTraceListManifest(context.Background(), tx, "org", strings.Repeat("b", 64), j, 1, time.Now().Unix())
+	require.NoError(t, err)
+	require.Equal(t, 2, updated.Prepared)
+	require.Equal(t, int64(400), updated.Bytes)
+	require.Equal(t, "preparing", updated.State)
+	require.Equal(t, "", updated.Reason)
+	require.NoError(t, tx.Rollback())
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestPreparedTerminalFailureRequiresAndChecksCandidateRevision(t *testing.T) {
+	var request traceListPublishRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"space_id":"space","query_id":"`+strings.Repeat("b", 64)+`","lease_token":"token","maintenance_generation":1,"rows":[],"failure":{"code":3035,"reason":"invalid_source"}}`), &request))
+	_, err := (&oceanBaseStore{}).traceListPublish(context.Background(), "org", request)
+	require.ErrorContains(t, err, "failure source")
+	request.Failure.TraceID = "abc"
+	request.Failure.SourceRevision = 1
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+	mock.ExpectBegin()
+	expectProjectionMaintenance(mock, true, true)
+	mock.ExpectQuery("SELECT request_json,state,reason").WillReturnRows(preparedJobRows(validPreparedRequest(), "preparing", 1, 0, 0, time.Now().Unix()+900))
+	mock.ExpectQuery("SELECT r.source_revision,s.source_revision").WithArgs("org", "space", request.QueryID, "abc").WillReturnRows(sqlmock.NewRows([]string{"manifest_revision", "current_revision"}).AddRow(2, 2))
+	mock.ExpectRollback()
+	response, err := s.traceListPublish(context.Background(), "org", request)
+	require.NoError(t, err)
+	require.Equal(t, readModelUnsupported("source_revision_changed"), response)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestPreparedNinthQueryEvictsCompletedCacheInsteadOfReportingBusy(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+	p := validPreparedRequest()
+	id, _ := traceListQueryID(p)
+	mock.ExpectBegin()
+	expectProjectionMaintenance(mock, true, true)
+	mock.ExpectQuery("SELECT complete FROM").WithArgs("org", "space").WillReturnRows(sqlmock.NewRows([]string{"complete"}).AddRow(true))
+	mock.ExpectQuery("SELECT request_json,state,reason").WillReturnRows(sqlmock.NewRows([]string{"request_json", "state", "reason", "failure_code", "generation", "total", "prepared", "bytes", "lease", "lease_until", "expires"}))
+	mock.ExpectExec("DELETE r FROM `test_trace_list_rows` r JOIN").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("DELETE FROM `test_trace_list_jobs` WHERE").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery("SELECT COUNT\\(\\*\\) FROM `test_trace_list_jobs`").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(8))
+	mock.ExpectQuery("SELECT query_id FROM .*state<>'preparing' OR expires_at<=").WithArgs("org", "space", sqlmock.AnyArg()).WillReturnRows(sqlmock.NewRows([]string{"query_id"}).AddRow(strings.Repeat("c", 64)))
+	mock.ExpectExec("DELETE FROM `test_trace_list_rows` WHERE").WithArgs("org", "space", strings.Repeat("c", 64)).WillReturnResult(sqlmock.NewResult(0, 20))
+	mock.ExpectExec("DELETE FROM `test_trace_list_jobs` WHERE").WithArgs("org", "space", strings.Repeat("c", 64)).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery("SELECT COUNT\\(\\*\\) FROM `test_trace_sources`").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+	mock.ExpectExec("INSERT INTO `test_trace_list_jobs`").WithArgs("org", "space", id, p.ProjectionContext, sqlmock.AnyArg(), "ready", "", 0, int64(1), 0, sqlmock.AnyArg(), sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	result, err := s.traceListPrepare(context.Background(), "org", p)
+	require.NoError(t, err)
+	require.Equal(t, "ready", result.(map[string]any)["state"])
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestPreparedWholeSpaceQueryKeepsOptionalAgentScopeDistinct(t *testing.T) {
+	scoped := validPreparedRequest()
+	whole := validPreparedRequest()
+	whole.AgentUUID = ""
+	whole.User = ""
+	require.NoError(t, validateTraceListPrepare(whole))
+	scopedID, err := traceListQueryID(scoped)
+	require.NoError(t, err)
+	wholeID, err := traceListQueryID(whole)
+	require.NoError(t, err)
+	require.NotEqual(t, scopedID, wholeID)
+	scope := traceListScope(whole)
+	require.Equal(t, "", scope["agent_uuid"])
+	require.Equal(t, "space", scope["space_id"])
+	where, args := traceListCandidateWhere("org", whole)
+	require.NotContains(t, where, "agent_uuid")
+	require.NotContains(t, where, "s.user_id=")
+	require.Equal(t, []any{"org", "space", int64(200000000), int64(100000000), "product"}, args)
+	whole.AgentUUID = strings.Repeat("a", 256)
+	require.Error(t, validateTraceListPrepare(whole))
+	whole.AgentUUID = ""
+	whole.SpaceID = ""
+	require.Error(t, validateTraceListPrepare(whole))
+}
+
+func TestPreparedRoutesKeepInvalidInputHTTPClassification(t *testing.T) {
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodPost, "list-prepare", `{"space_id":"","from":100,"to":200,"query_spec":{}}`},
+		{http.MethodGet, "list-page?space_id=space&query_id=invalid", ``},
+		{http.MethodGet, "list-work?space_id=space&projection_context=invalid&worker_id=worker", ``},
+		{http.MethodPost, "list-publish", `{"space_id":"space","query_id":"` + strings.Repeat("b", 64) + `","lease_token":"token","maintenance_generation":1,"rows":[],"failure":{"code":3035,"reason":"invalid_source"}}`},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			h := &handler{backend: &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}, cfg: config{Enabled: true, QueryTimeout: time.Second}}
+			request := httptest.NewRequest(tc.method, "/api/v1/ai-vision/traces/read-model/"+tc.path, strings.NewReader(tc.body))
+			request = request.WithContext(authtypes.NewContextWithClaims(request.Context(), authtypes.Claims{OrgID: valuer.GenerateUUID().StringValue()}))
+			response := httptest.NewRecorder()
+			h.ReadModel(response, request)
+			require.Equal(t, http.StatusBadRequest, response.Code)
+			require.Contains(t, response.Body.String(), "invalid")
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+func TestPreparedContentClassificationUsesPredicateFields(t *testing.T) {
+	for _, tc := range []struct {
+		name, spec            string
+		needsMoreThanMetadata bool
+	}{
+		{"input Tokens", `{"filters":[{"field":"input_tokens","op":">=","value":1}]}`, false},
+		{"output Tokens", `{"filters":[{"field":"attributes.gen_ai.usage.output_tokens","op":">=","value":1}]}`, false},
+		{"name value resembles content", `{"filters":[{"field":"name","op":"LIKE","value":"result input output arguments"}]}`, false},
+		{"Trace ID search", `{"keyword":"input","searchType":"traceId"}`, false},
+		{"default Trace ID search", `{"keyword":"result"}`, false},
+		{"single span model", `{"filters":[{"field":"attributes.gen_ai.request.model","op":"=","value":"input-model"}]}`, false},
+		{"input search", `{"keyword":"needle","searchType":"input"}`, true},
+		{"output search", `{"keyword":"needle","searchType":"output"}`, true},
+		{"input search alias", `{"keyword":"needle","search_type":"input"}`, true},
+		{"input keyword", `{"input_keyword":"needle"}`, true},
+		{"empty keyword", `{"keyword":"","searchType":"input"}`, false},
+		{"input field", `{"filters":[{"field":"attributes.gen_ai.input.messages","op":"LIKE","value":"needle"}]}`, true},
+		{"output field", `{"filters":[{"field":"attributes.gen_ai.output.messages","op":"LIKE","value":"needle"}]}`, true},
+		{"preview field", `{"filters":[{"field":"ioPreview","op":"IS_NOT_NULL"}]}`, true},
+		{"tool arguments", `{"filters":[{"field":"attributes.gen_ai.tool.call.arguments","op":"LIKE","value":"needle"}]}`, true},
+		{"tool result", `{"filters":[{"field":"attributes.gen_ai.tool.call.result","op":"LIKE","value":"needle"}]}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var spec map[string]any
+			require.NoError(t, json.Unmarshal([]byte(tc.spec), &spec))
+			full, _, raw := traceListProjectionFilters(spec)
+			keyword, _ := traceListKeywordPredicate(spec)
+			require.Equal(t, tc.needsMoreThanMetadata, full || raw || keyword != "")
+		})
+	}
+}
+
+func TestPreparedMetadataFilterReusesProjectionWithoutCompleteContent(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+	p := validPreparedRequest()
+	require.NoError(t, json.Unmarshal([]byte(`{"filters":[{"field":"input_tokens","op":">=","value":1}]}`), &p.QuerySpec))
+	mock.ExpectBegin()
+	expectProjectionSummaryCapability(mock)
+	mock.ExpectQuery(`SELECT p.trace_id,OCTET_LENGTH\(p.metadata_json_v1\)`).
+		WillReturnRows(sqlmock.NewRows([]string{"trace_id", "size"}).AddRow("abc", 512))
+	mock.ExpectQuery(`SELECT p.trace_id,p.metadata_json_v1,p.preview_json`).
+		WillReturnRows(sqlmock.NewRows([]string{"trace_id", "row", "preview"}).AddRow("abc",
+			`{"trace_id":"abc","input_tokens":7,"_contentComplete":false}`,
+			`{"version":"native-trace-preview-v1","complete":true,"input":"preview","output":null,"inputTruncated":true,"outputTruncated":false,"rootObservationId":"root"}`))
+	mock.ExpectRollback()
+	tx, err := s.beginReadModel(context.Background(), false)
+	require.NoError(t, err)
+	rows := []map[string]any{{"trace_id": "abc", "source_revision": int64(1)}}
+	require.NoError(t, s.traceListReuseProjections(context.Background(), tx, "org", p, rows, 16<<20))
+	require.Equal(t, false, rows[0]["projection_content_complete"])
+	row := rows[0]["projection"].(map[string]any)
+	require.Equal(t, "7", row["input_tokens"].(json.Number).String())
+	require.Equal(t, int64(1), row["sourceRevision"])
+	require.NotContains(t, row, "attributes.gen_ai.input.messages")
+	require.NoError(t, tx.Rollback())
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestPreparedWorkBatchReturnsOnlyProvenKeywordResults(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+	p := validPreparedRequest()
+	p.QuerySpec["searchType"] = "output"
+	p.QuerySpec["keyword"] = "ß_%'\\"
+	p.QuerySpec["input_keyword"] = "other"
+	id := strings.Repeat("b", 64)
+	mock.ExpectBegin()
+	expectProjectionMaintenance(mock, true, true)
+	mock.ExpectQuery("SELECT query_id FROM").WillReturnRows(sqlmock.NewRows([]string{"query_id"}).AddRow(id))
+	mock.ExpectQuery("SELECT request_json,state,reason").WillReturnRows(preparedJobRows(p, "preparing", 25, 0, 0, time.Now().Unix()+900))
+	mock.ExpectExec("UPDATE .* SET lease_token").WillReturnResult(sqlmock.NewResult(0, 1))
+	candidates := sqlmock.NewRows([]string{"trace_id", "source_revision"})
+	sizes := sqlmock.NewRows([]string{"trace_id", "size"})
+	scope := []driver.Value{"org", "space", p.ProjectionContext, "owner", "product", int64(100000000), int64(200000000)}
+	preflight := append([]driver.Value{}, scope...)
+	fetch := append([]driver.Value{p.QuerySpec["keyword"], p.QuerySpec["input_keyword"]}, scope...)
+	for i := 1; i <= 25; i++ {
+		trace := strconv.Itoa(i)
+		candidates.AddRow(trace, i)
+		preflight = append(preflight, trace, int64(i))
+		if i == 25 { // An out-of-window or stale projection is absent.
+			continue
+		}
+		if i == 24 {
+			sizes.AddRow(trace, 1<<20)
+			continue
+		}
+		sizes.AddRow(trace, 512)
+		fetch = append(fetch, trace, int64(i))
+	}
+	mock.ExpectQuery("SELECT trace_id,source_revision FROM .*prepared=FALSE ORDER BY trace_id LIMIT").WithArgs("org", "space", id, 25).WillReturnRows(candidates)
+	expectProjectionSummaryCapability(mock)
+	mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WithArgs("test_trace_projections", ingest.TraceProjectionRowKeysColumn).
+		WillReturnRows(sqlmock.NewRows([]string{"kind", "extra", "expression"}).AddRow("longtext", "STORED GENERATED", ingest.TraceProjectionRowKeysExpression))
+	proof := `s.source_revision=p.source_revision AND s.dirty=FALSE AND s.scope_valid=TRUE.*BINARY s.user_id=BINARY \?.*BINARY s.agent_product=BINARY \?.*s.min_timestamp>=\? AND s.max_timestamp<\?.*\(p.trace_id,p.source_revision\) IN`
+	mock.ExpectQuery(`SELECT p.trace_id,OCTET_LENGTH\(p.metadata_json_v1\).*OCTET_LENGTH\(p.row_keys_json_v1\).*` + proof).WithArgs(preflight...).WillReturnRows(sizes)
+	keys := `["attributes.gen_ai.input.messages","attributes.gen_ai.output.messages"]`
+	flagged := strings.TrimSuffix(keys, "]") + `,"_contentComplete"]`
+	data := sqlmock.NewRows([]string{"trace_id", "summary", "preview", "keys", "matched"}).
+		AddRow("2", `{"trace_id":"2","_contentComplete":true}`, `{}`, flagged, 0).
+		AddRow("1", `{"trace_id":"1","_contentComplete":null}`, `{}`, keys, 1).
+		AddRow("3", `{"trace_id":"3","_contentComplete":false}`, `{}`, flagged, 0).
+		AddRow("4", `{"trace_id":"4","_contentComplete":null}`, `{}`, flagged, 1).
+		AddRow("5", `{"trace_id":"5","_contentComplete":"true"}`, `{}`, flagged, 1).
+		AddRow("6", `{"trace_id":"6"}`, `{}`, `["attributes.gen_ai.input.messages"]`, 1).
+		AddRow("7", `{"trace_id":"other"}`, `{}`, keys, 1).
+		AddRow("8", `{"trace_id":"8","name":"`+strings.Repeat("<", 12000)+`"}`, `{}`, keys, 1)
+	mock.ExpectQuery(`SELECT p.trace_id,p.metadata_json_v1,p.preview_json,p.row_keys_json_v1,.*LOCATE\(BINARY \?,BINARY p.output_text\)>0 AND LOCATE\(BINARY \?,BINARY p.input_text\)>0.*` + proof).
+		WithArgs(fetch...).WillReturnRows(data)
+	mock.ExpectCommit()
+	got, err := s.traceListWork(context.Background(), "org", "space", p.ProjectionContext, "worker", 25)
+	require.NoError(t, err)
+	rows := got.(map[string]any)["job"].(map[string]any)["candidates"].([]map[string]any)
+	require.Len(t, rows, 25)
+	for i, row := range rows {
+		if i >= 2 {
+			require.NotContains(t, row, "projection")
+			require.NotContains(t, row, "projection_keyword_match")
+			continue
+		}
+		require.Equal(t, i == 0, row["projection_keyword_match"])
+		require.Equal(t, false, row["projection_content_complete"])
+		summary := row["projection"].(map[string]any)
+		require.Equal(t, true, summary["_contentComplete"])
+		require.Equal(t, int64(i+1), summary["sourceRevision"])
+		require.NotContains(t, summary, "attributes.gen_ai.input.messages")
+	}
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestPreparedPublishBatchChecksEveryRevisionBeforeWriting(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+	id := strings.Repeat("b", 64)
+	mock.ExpectBegin()
+	expectProjectionMaintenance(mock, true, true)
+	mock.ExpectQuery("SELECT request_json,state,reason").WillReturnRows(preparedJobRows(validPreparedRequest(), "preparing", 2, 0, 0, time.Now().Unix()+900))
+	mock.ExpectQuery(`SELECT r.trace_id,r.source_revision,r.prepared,s.source_revision.*r.trace_id IN \(\?,\?\)`).WithArgs("org", "space", id, "abc", "def").
+		WillReturnRows(sqlmock.NewRows([]string{"trace_id", "revision", "prepared", "current"}).AddRow("abc", 1, false, 1).AddRow("def", 1, false, 2))
+	mock.ExpectRollback()
+	result, err := s.traceListPublish(context.Background(), "org", traceListPublishRequest{SpaceID: "space", QueryID: id, LeaseToken: "token", MaintenanceGeneration: 1, Rows: []traceListPreparedRow{validPreparedRow(), {TraceID: "def", SourceRevision: 1}}})
+	require.NoError(t, err)
+	require.Equal(t, readModelUnsupported("source_revision_changed"), result)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestPreparedContentFilterFallsBackForIncompleteProjections(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+	p := validPreparedRequest()
+	p.QuerySpec["searchType"] = "output"
+	p.QuerySpec["keyword"] = "needle"
+	p.QuerySpec["filters"] = []any{map[string]any{"field": "attributes.gen_ai.input.messages", "op": "LIKE", "value": "%needle%"}}
+	var candidates []map[string]any
+	sizes := sqlmock.NewRows([]string{"trace_id", "size"})
+	content := sqlmock.NewRows([]string{"trace_id", "content", "preview"})
+	for i, extra := range []string{
+		`"attributes.gen_ai.output.messages":"needle"`,
+		`"attributes.gen_ai.output.messages":"needle","_contentComplete":true`,
+		`"attributes.gen_ai.output.messages":null,"_contentComplete":false`,
+		`"attributes.gen_ai.output.messages":"needle","_contentComplete":null`,
+		`"attributes.gen_ai.output.messages":"needle","_contentComplete":"true"`,
+		`"_contentComplete":true`,
+	} {
+		id := strconv.Itoa(i + 1)
+		candidates = append(candidates, map[string]any{"trace_id": id, "source_revision": int64(1)})
+		sizes.AddRow(id, 512)
+		content.AddRow(id, `{"trace_id":"`+id+`","attributes.gen_ai.input.messages":"needle",`+extra+`}`, `{}`)
+	}
+	mock.ExpectBegin()
+	expectProjectionSummaryCapability(mock)
+	mock.ExpectQuery(`SELECT p.trace_id,OCTET_LENGTH\(p.content_json_v1\)`).WillReturnRows(sizes)
+	mock.ExpectQuery(`SELECT p.trace_id,p.content_json_v1,p.preview_json FROM`).WillReturnRows(content)
+	mock.ExpectRollback()
+	tx, err := s.beginReadModel(context.Background(), false)
+	require.NoError(t, err)
+	require.NoError(t, s.traceListReuseProjections(context.Background(), tx, "org", p, candidates, 16<<20))
+	for i, candidate := range candidates {
+		require.NotContains(t, candidate, "projection_keyword_match")
+		if i < 2 {
+			require.Equal(t, true, candidate["projection_content_complete"])
+			require.Equal(t, "needle", candidate["projection"].(map[string]any)["attributes.gen_ai.output.messages"])
+		} else {
+			require.NotContains(t, candidate, "projection")
+		}
+	}
+	require.NoError(t, tx.Rollback())
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestPreparedProjectionBudgetChecksStoredAndEscapedBytes(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+	p := validPreparedRequest()
+	candidates := []map[string]any{
+		{"trace_id": "a", "source_revision": int64(1)},
+		{"trace_id": "b", "source_revision": int64(2)},
+		{"trace_id": "c", "source_revision": int64(3)},
+	}
+	mock.ExpectBegin()
+	expectProjectionSummaryCapability(mock)
+	mock.ExpectQuery(`SELECT p.trace_id,OCTET_LENGTH\(p.metadata_json_v1\)`).
+		WillReturnRows(sqlmock.NewRows([]string{"trace_id", "size"}).AddRow("b", 300).AddRow("c", 130).AddRow("a", 200))
+	// Reserve a then c, even when the database returns b first. After JSON
+	// escaping a is over budget, but c can still use its verified projection.
+	mock.ExpectQuery(`SELECT p.trace_id,p.metadata_json_v1,p.preview_json FROM`).
+		WithArgs("org", "space", p.ProjectionContext, "owner", "product", int64(100000000), int64(200000000), "a", int64(1), "c", int64(3)).
+		WillReturnRows(sqlmock.NewRows([]string{"trace_id", "summary", "preview"}).
+			AddRow("a", `{"trace_id":"a","name":"`+strings.Repeat("<", 50)+`"}`, `{}`).
+			AddRow("c", `{"trace_id":"c"}`, `{}`))
+	mock.ExpectRollback()
+	tx, err := s.beginReadModel(context.Background(), false)
+	require.NoError(t, err)
+	require.NoError(t, s.traceListReuseProjections(context.Background(), tx, "org", p, candidates, 330))
+	require.NotContains(t, candidates[0], "projection")
+	require.NotContains(t, candidates[1], "projection")
+	require.Equal(t, int64(3), candidates[2]["projection"].(map[string]any)["sourceRevision"])
+	require.NoError(t, tx.Rollback())
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestPreparedObservationFilterSkipsProjectionReads(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+	p := validPreparedRequest()
+	p.QuerySpec["input_keyword"] = "needle"
+	candidates := []map[string]any{{"trace_id": "a", "source_revision": int64(1)}}
+	mock.ExpectBegin()
+	mock.ExpectRollback()
+	tx, err := s.beginReadModel(context.Background(), false)
+	require.NoError(t, err)
+	for _, field := range []string{"attributes.gen_ai.operation.name", "attributes.gen_ai.tool.call.arguments", "attributes.gen_ai.tool.call.result"} {
+		p.QuerySpec["filters"] = []any{map[string]any{"field": field}}
+		require.NoError(t, s.traceListReuseProjections(context.Background(), tx, "org", p, candidates, 16<<20))
+		require.NotContains(t, candidates[0], "projection")
+	}
+	require.NoError(t, tx.Rollback())
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestPreparedKeywordProofKeepsNonIOKeywordForCanonicalFiltering(t *testing.T) {
+	for _, field := range []string{"traceId", "name", "sessionId"} {
+		query, args := traceListKeywordPredicate(map[string]any{"searchType": field, "keyword": "other", "input_keyword": "α_%"})
+		require.Equal(t, "LOCATE(BINARY ?,BINARY p.input_text)>0", query)
+		require.Equal(t, []any{"α_%"}, args)
+	}
+}
+
+func TestPreparedModelFilterReusesOnlySingleSpanProjections(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+	p := validPreparedRequest()
+	p.QuerySpec["filters"] = []any{map[string]any{"field": "attributes.gen_ai.request.model", "op": "=", "value": "model"}}
+	candidates := []map[string]any{{"trace_id": "a", "source_revision": int64(1)}, {"trace_id": "b", "source_revision": int64(2)}}
+	mock.ExpectBegin()
+	expectProjectionSummaryCapability(mock)
+	mock.ExpectQuery(`SELECT p.trace_id,OCTET_LENGTH\(p.metadata_json_v1\).*p.node_count=1`).
+		WillReturnRows(sqlmock.NewRows([]string{"trace_id", "size"}).AddRow("a", 512))
+	mock.ExpectQuery(`SELECT p.trace_id,p.metadata_json_v1,p.preview_json FROM.*p.node_count=1`).
+		WithArgs("org", "space", p.ProjectionContext, "owner", "product", int64(100000000), int64(200000000), "a", int64(1)).
+		WillReturnRows(sqlmock.NewRows([]string{"trace_id", "summary", "preview"}).
+			AddRow("a", `{"trace_id":"a","span_count":1,"attributes.gen_ai.request.model":"model"}`, `{}`))
+	mock.ExpectRollback()
+	tx, err := s.beginReadModel(context.Background(), false)
+	require.NoError(t, err)
+	require.NoError(t, s.traceListReuseProjections(context.Background(), tx, "org", p, candidates, 16<<20))
+	require.Contains(t, candidates[0], "projection")
+	require.NotContains(t, candidates[1], "projection")
+	require.NoError(t, tx.Rollback())
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestPreparedUnmatchedPublishesOnlyValidatedEligibilityAndRevision(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+	id := strings.Repeat("b", 64)
+	row := validPreparedRow()
+	row.Matches = false
+	p := traceListPublishRequest{SpaceID: "space", QueryID: id, LeaseToken: "token", MaintenanceGeneration: 1, Rows: []traceListPreparedRow{row}}
+	p.Rows[0].Row = json.RawMessage(`{"trace_id":"abc","spans":[]}`)
+	_, err = s.traceListPublish(context.Background(), "org", p)
+	require.ErrorContains(t, err, "invalid prepared list metadata field")
+	p.Rows[0] = row
+	// The validated summary would overflow the cache. The stored envelope
+	// fits exactly and contributes to the window count without any page data.
+	size := len(`{"trace_id":"abc","source_revision":1,"eligible":true,"matches":false}`)
+	mock.ExpectBegin()
+	expectProjectionMaintenance(mock, true, true)
+	mock.ExpectQuery("SELECT request_json,state,reason").
+		WillReturnRows(preparedJobRows(validPreparedRequest(), "preparing", 3, 1, traceListPreparedCacheLimit-int64(size), time.Now().Unix()+900))
+	mock.ExpectQuery("SELECT r.trace_id,r.source_revision,r.prepared,s.source_revision").
+		WillReturnRows(sqlmock.NewRows([]string{"trace_id", "revision", "prepared", "current"}).AddRow("abc", 1, false, 1))
+	mock.ExpectExec("UPDATE .*trace_list_rows.*SET prepared=TRUE").WithArgs(true, false, nil, nil, nil, size, "org", "space", id, "abc").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE .*trace_list_jobs.*SET state").WithArgs("preparing", "", 0, 2, int64(traceListPreparedCacheLimit), sqlmock.AnyArg(), sqlmock.AnyArg(), "org", "space", id).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	got, err := s.traceListPublish(context.Background(), "org", p)
+	require.NoError(t, err)
+	require.Equal(t, "preparing", got.(map[string]any)["state"])
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestPreparedManifestGenerationChangeClearsOldRowsEvenAboveLimit(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+	ctx := context.Background()
+	id := strings.Repeat("b", 64)
+	now := time.Now().Unix()
+	j := traceListJob{Request: validPreparedRequest(), State: "ready", Generation: 1, Total: 2, Prepared: 2, Bytes: 400, Lease: "previous", LeaseUntil: now + 120}
+	over := traceListPreparedCandidateLimit + 1
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM .*trace_sources`).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(over))
+	mock.ExpectExec("DELETE FROM .*trace_list_rows.* WHERE org_id=.* AND space_id=.* AND query_id=").
+		WithArgs("org", "space", id).WillReturnResult(sqlmock.NewResult(0, 2))
+	mock.ExpectExec("UPDATE .*trace_list_jobs.* SET lease_token='',lease_until=0,worker_id=''").
+		WithArgs("org", "space", id).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE .*trace_list_jobs.* SET state").
+		WithArgs("failed", "preparation_candidate_limit", 3036, int64(2), over, 0, int64(0), now+traceListPreparedIdleSeconds, "org", "space", id).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	tx, err := s.beginReadModel(ctx, false)
+	require.NoError(t, err)
+	failed, err := s.refreshTraceListManifest(ctx, tx, "org", id, j, 2, now)
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit())
+	require.Equal(t, "failed", failed.State)
+	require.Equal(t, int64(2), failed.Generation)
+	require.Zero(t, failed.Prepared)
+	require.Zero(t, failed.Bytes)
+	require.Empty(t, failed.Lease)
+	require.Zero(t, failed.LeaseUntil)
+
+	// The new generation can reuse a Trace ID and revision number. When it
+	// drops under the cap, both results must be prepared from scratch.
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM .*trace_sources`).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(2))
+	mock.ExpectExec("DELETE r FROM .*trace_list_rows.* LEFT JOIN").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("INSERT IGNORE INTO .*trace_list_rows").WillReturnResult(sqlmock.NewResult(0, 2))
+	mock.ExpectQuery(`SELECT COUNT\(\*\),COALESCE\(SUM\(prepared\),0\),COALESCE\(SUM\(encoded_bytes\),0\)`).
+		WillReturnRows(sqlmock.NewRows([]string{"total", "prepared", "bytes"}).AddRow(2, 0, 0))
+	mock.ExpectExec("UPDATE .*trace_list_jobs.* SET state").
+		WithArgs("preparing", "", 0, int64(2), 2, 0, int64(0), now+1+traceListPreparedIdleSeconds, "org", "space", id).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+	tx, err = s.beginReadModel(ctx, false)
+	require.NoError(t, err)
+	refreshed, err := s.refreshTraceListManifest(ctx, tx, "org", id, failed, 2, now+1)
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit())
+	require.Equal(t, "preparing", refreshed.State)
+	require.Zero(t, refreshed.Prepared)
+	require.NoError(t, mock.ExpectationsWereMet())
+}

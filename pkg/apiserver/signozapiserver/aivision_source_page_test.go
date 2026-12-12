@@ -35,14 +35,29 @@ func TestSourcePageIsRegisteredBehindMainAPIAuthorization(t *testing.T) {
 }
 
 func TestSessionRecoveryIsRegisteredBehindMainAPIAuthorization(t *testing.T) {
-	p := &provider{aivisionHandler: &sourcePageRouteHandler{}, authzMiddleware: &middleware.AuthZ{}}
-	router := mux.NewRouter()
-	require.NoError(t, p.addAIVisionRoutes(router))
-	path := "/api/v1/ai-vision/traces/read-model/sessions/recovery?space_id=space&from=100&to=200"
-	get := httptest.NewRecorder()
-	router.ServeHTTP(get, httptest.NewRequest(http.MethodGet, path, nil))
-	require.Equal(t, http.StatusUnauthorized, get.Code)
-	post := httptest.NewRecorder()
-	router.ServeHTTP(post, httptest.NewRequest(http.MethodPost, path, nil))
-	require.Equal(t, http.StatusMethodNotAllowed, post.Code)
+	for _, action := range []string{"sessions/recovery", "list-page", "list-work"} {
+		t.Run(action, func(t *testing.T) {
+			p := &provider{aivisionHandler: &sourcePageRouteHandler{}, authzMiddleware: &middleware.AuthZ{}}
+			router := mux.NewRouter()
+			require.NoError(t, p.addAIVisionRoutes(router))
+			path := "/api/v1/ai-vision/traces/read-model/" + action + "?space_id=space&from=100&to=200"
+			get := httptest.NewRecorder()
+			router.ServeHTTP(get, httptest.NewRequest(http.MethodGet, path, nil))
+			require.Equal(t, http.StatusUnauthorized, get.Code)
+			post := httptest.NewRecorder()
+			router.ServeHTTP(post, httptest.NewRequest(http.MethodPost, path, nil))
+			require.Equal(t, http.StatusMethodNotAllowed, post.Code)
+		})
+	}
+}
+
+func TestPreparedWritesAreRegisteredBehindAuthorization(t *testing.T) {
+	for _, action := range []string{"list-prepare", "list-publish"} {
+		p := &provider{aivisionHandler: &sourcePageRouteHandler{}, authzMiddleware: &middleware.AuthZ{}}
+		router := mux.NewRouter()
+		require.NoError(t, p.addAIVisionRoutes(router))
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/v1/ai-vision/traces/read-model/"+action, nil))
+		require.Equal(t, http.StatusUnauthorized, response.Code)
+	}
 }

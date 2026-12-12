@@ -104,6 +104,13 @@ func TraceProjectionOperationPreviewsReady(ctx context.Context, db statisticsSch
 	return ready, err
 }
 
+// TraceProjectionRowKeysReady verifies the presence proof for metadata-only
+// keyword matching without requiring the unrelated metrics columns.
+func TraceProjectionRowKeysReady(ctx context.Context, db statisticsSchemaReader, prefix string) (bool, error) {
+	ready, _, err := traceProjectionSummaryDefinition(ctx, db, prefix, [3]string{TraceProjectionRowKeysColumn, "LONGTEXT", TraceProjectionRowKeysExpression})
+	return ready, err
+}
+
 // Metrics recovery needs both complete observations and a presence proof: the
 // existing metadata object intentionally supplies null for absent fields.
 func TraceProjectionMetricsWindowColumnsReady(ctx context.Context, db statisticsSchemaReader, prefix string) (bool, error) {

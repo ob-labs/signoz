@@ -24,7 +24,7 @@ func TestReadModelCapabilitiesRequireNoTransactionalStore(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	var result map[string]any
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &result))
-	require.Equal(t, map[string]any{"supported": true, "contract": "native-trace-performance-capabilities-v1", "content_projection": "native-trace-content-v1", "operation_facts": true, "source_pages": true}, result["data"])
+	require.Equal(t, map[string]any{"supported": true, "contract": "native-trace-performance-capabilities-v1", "content_projection": "native-trace-content-v1", "operation_facts": true, "source_pages": true, "prepared_list": true}, result["data"])
 }
 
 func TestReadModelCapabilitiesRejectQueriesAndWrites(t *testing.T) {
