@@ -359,7 +359,7 @@ func (store *oceanBaseStore) getTraceDetail(ctx context.Context, orgID, traceID 
 	if err != nil {
 		return nativeTraceDetailResponse{}, err
 	}
-	projection := nativeSpanProjection
+	var projection string
 	source := store.tracesTable()
 	if params.TraceOutline {
 		source += " AS trace_span" + nativeOutlineResource.join + nativeOutlineAttribute.join
@@ -378,12 +378,12 @@ func (store *oceanBaseStore) getTraceDetail(ctx context.Context, orgID, traceID 
 			fmt.Sprintf(" ON preview_count <= %d AND preview_bytes <= %d AND (", maxTracePreviewSpans, maxTracePreviewSourceBytes) + where + ")"
 		args = append(args, args...)
 		where = "1=1"
-		projection = store.pilotStatusProjection(projection, "versioned_spans") + ", preview_count, source_row_revision"
+		projection = store.pilotStatusProjection("versioned_spans") + ", preview_count, source_row_revision"
 	} else {
 		// An exact content search derives its locator from this detail. The
 		// drawer must be able to reject it after an in-place Span update.
 		source += " AS trace_span"
-		projection = store.pilotStatusProjection(projection, "trace_span") + ", " + nativeSpanRevision
+		projection = store.pilotStatusProjection("trace_span") + ", " + nativeSpanRevision
 	}
 	query := `SELECT ` + projection + `
 	FROM ` + source + ` WHERE ` + where + ` ORDER BY timestamp ASC`
@@ -683,7 +683,7 @@ FROM ` + store.tracesTable() + ` WHERE ` + where + ` GROUP BY trace_id ORDER BY 
 		}
 		spanRows, spanErr := store.queryRows(
 			ctx,
-			"SELECT "+store.pilotStatusProjection(nativeSpanProjection, store.tracesTable())+" FROM "+store.tracesTable()+" WHERE "+spanWhere+" ORDER BY timestamp ASC",
+			"SELECT "+store.pilotStatusProjection(store.tracesTable())+" FROM "+store.tracesTable()+" WHERE "+spanWhere+" ORDER BY timestamp ASC",
 			spanArgs...,
 		)
 		if spanErr != nil {
@@ -1613,7 +1613,7 @@ func (store *oceanBaseStore) getSpanBatch(ctx context.Context, orgID string, par
 	if err != nil {
 		return nativeSpanBatchResponse{}, err
 	}
-	projection := store.pilotStatusProjection(nativeSpanProjection, "trace_span") + ", " + nativeSpanRevision
+	projection := store.pilotStatusProjection("trace_span") + ", " + nativeSpanRevision
 	rows, err := store.queryRows(ctx, "SELECT "+projection+" FROM "+store.tracesTable()+" AS trace_span WHERE "+where+" ORDER BY timestamp ASC", args...)
 	if err != nil {
 		return nativeSpanBatchResponse{}, err
@@ -1792,7 +1792,7 @@ func (store *oceanBaseStore) candidateSpanPage(ctx context.Context, params nativ
 	spanOffset := (params.Page - 1) * params.Limit
 	// Count and page share one storage snapshot and evaluate the JSON predicate
 	// once. Only an empty page beyond page one needs a separate count.
-	columns := store.pilotStatusProjection(nativeSpanProjection, store.tracesTable())
+	columns := store.pilotStatusProjection(store.tracesTable())
 	if extra != "" {
 		columns += ", timestamp AS candidate_timestamp"
 	}

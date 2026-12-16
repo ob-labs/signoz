@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/SigNoz/signoz/pkg/errors"
 )
 
 func pilotLogSQL() string {
@@ -18,7 +20,7 @@ func pilotExecutedToolSQL(condition string) string {
 	return `((` + condition + `) AND COALESCE(` + logTextAttributeSQL("pilot.tool.outcome") + `, '') NOT IN ('cancelled', 'blocked'))`
 }
 
-func (store *oceanBaseStore) pilotStatusProjection(columns, source string) string {
+func (store *oceanBaseStore) pilotStatusProjection(source string) string {
 	text := func(table, field, key string) string {
 		return `NULLIF(JSON_UNQUOTE(JSON_EXTRACT(` + table + `.` + field + `, '$."` + key + `"')), '')`
 	}
@@ -40,7 +42,7 @@ func (store *oceanBaseStore) pilotStatusProjection(columns, source string) strin
 		AND ` + log("gen_ai.tool.call.id") + ` = ` + attrs("gen_ai.tool.call.id") + `
 		AND ` + log("tool_name") + ` = ` + attrs("gen_ai.tool.name") + `
 	), 0) ELSE ` + source + `.status_code END AS status_code,`
-	return strings.Replace(columns, "status_code,", status, 1)
+	return strings.Replace(nativeSpanProjection, "status_code,", status, 1)
 }
 
 func pilotToolConditionSQL(eventName, legacy string) string {
@@ -53,7 +55,7 @@ func eventStreamPage(params map[string]any, event string, args []any, limit int)
 	values := cloneDashboardArgs(args)
 	if name, ok := params["event"].(string); ok && name != "" {
 		if len(name) > 512 {
-			return "", nil, fmt.Errorf("invalid event filter")
+			return "", nil, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid event filter")
 		}
 		tail = ` AND ` + event + ` = ?`
 		values = append(values, name)
@@ -63,7 +65,7 @@ func eventStreamPage(params map[string]any, event string, args []any, limit int)
 	if raw, ok := params["offset"]; ok {
 		offset, err := asInt64(raw)
 		if err != nil || offset < 0 || offset > 10000000 {
-			return "", nil, fmt.Errorf("invalid event offset")
+			return "", nil, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid event offset")
 		}
 		tail += ` OFFSET ?`
 		values = append(values, offset)
