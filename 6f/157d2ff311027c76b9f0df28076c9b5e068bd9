@@ -1,0 +1,91 @@
+pkg/apiserver/signozapiserver/aivision_source_page_test.go
+  s_5409f507a00737::t_eb9bfaac6f350f 38
+pkg/ingest/trace_list_preparation.go
+  s_5409f507a00737::t_eb9bfaac6f350f 10,31,42-55,57
+  s_5409f507a00737::t_0bbdb46284da9b 56
+pkg/ingest/trace_projection_summary_test.go
+  s_5409f507a00737::t_eb9bfaac6f350f 44,194,196,198,200,249-251,260,262,265,268-279
+pkg/apiserver/signozapiserver/aivision.go
+  s_5409f507a00737::t_eb9bfaac6f350f 35
+pkg/modules/aivision/trace_detail_isolation_test.go
+  s_5409f507a00737::t_eb9bfaac6f350f 1-141
+pkg/telemetrystore/oceanbasetelemetrystore/projection_lifecycle_test.go
+  s_5409f507a00737::t_eb9bfaac6f350f 35-43,54,110,141,171,182,241,306,348,351-359,367,391
+pkg/modules/aivision/session_read_model.go
+  s_5409f507a00737::t_eb9bfaac6f350f 330-331,375,502
+pkg/ingest/trace_projection_summary.go
+  s_5409f507a00737::t_eb9bfaac6f350f 20-26,88-89,92-103,128
+docs/api/openapi.yml
+  s_5409f507a00737::t_eb9bfaac6f350f 12029-12088
+pkg/modules/aivision/native.go
+  s_5409f507a00737::t_d60b5f07e0f095 1652
+  s_5409f507a00737::t_eb9bfaac6f350f 54,86-90,184-190,247,261,264-266,278-283,290,391-396,404,421,434,489-491,634,637,1646-1648,1650-1651,1653-1655,1659-1666
+  s_3428f72bd46364::t_782ba5bc0d00a7 1667
+pkg/modules/aivision/handler.go
+  s_5409f507a00737::t_eb9bfaac6f350f 272-273
+pkg/modules/aivision/trace_list_partial_test.go
+  s_5409f507a00737::t_eb9bfaac6f350f 1-162
+pkg/modules/aivision/trace_list_preparation_integration_test.go
+  s_5409f507a00737::t_eb9bfaac6f350f 255-318,359,393-416
+pkg/modules/aivision/trace_list_metadata_test.go
+  s_5409f507a00737::t_eb9bfaac6f350f 1-129
+pkg/modules/aivision/read_model_metadata.go
+  s_5409f507a00737::t_eb9bfaac6f350f 6,30-65
+pkg/modules/aivision/native_test.go
+  s_5409f507a00737::t_eb9bfaac6f350f 9-14
+pkg/modules/aivision/testdata/trace_list_preparation_probe.py
+  s_5409f507a00737::t_eb9bfaac6f350f 130-170
+pkg/modules/aivision/trace_list_prepared.go
+  s_5409f507a00737::t_eb9bfaac6f350f 45-47,58,116-122,143,190-302,315-317,345-346,348-350,492-494,671,799-802,804-808,831-837,842-850,895,922,924,944-945,970-976,993-994,1001,1008,1012,1017-1022,1027-1029,1035,1042-1043,1049,1052-1053,1058,1064-1065,1078,1247-1249,1340-1343,1360,1461-1467
+pkg/modules/aivision/trace_list_ready_page_test.go
+  s_5409f507a00737::t_eb9bfaac6f350f 37,132,138-140,151,153-154,156-157,159
+pkg/modules/aivision/read_model.go
+  s_5409f507a00737::t_eb9bfaac6f350f 15,96-97,99-100,102-103,105-111,211,224-229,1360,1362-1363,1395
+pkg/modules/aivision/module_test.go
+  s_5409f507a00737::t_eb9bfaac6f350f 119,133,135-139
+pkg/modules/aivision/trace_publication_validation_test.go
+  s_5409f507a00737::t_eb9bfaac6f350f 1-175
+pkg/modules/aivision/trace_list_metadata.go
+  s_5409f507a00737::t_eb9bfaac6f350f 1-143
+pkg/modules/aivision/session_summary_memory_test.go
+  s_5409f507a00737::t_eb9bfaac6f350f 27,30,32,66,150-159
+  s_5409f507a00737::t_6e13375f175f14 160-161
+pkg/modules/aivision/trace_content_limit_test.go
+  s_5409f507a00737::t_eb9bfaac6f350f 1-81
+pkg/modules/aivision/trace_list_prepared_test.go
+  s_5409f507a00737::t_eb9bfaac6f350f 442,457,467,495,497-501,512-515,565-574,712,714-716,771,773-774,803-808,840-842,844,849,851-853
+pkg/modules/aivision/trace_publication_validation.go
+  s_5409f507a00737::t_eb9bfaac6f350f 1-116
+pkg/modules/aivision/read_model_source_page.go
+  s_5409f507a00737::t_eb9bfaac6f350f 20,151
+pkg/modules/aivision/session_read_model_integration_test.go
+  s_5409f507a00737::t_eb9bfaac6f350f 98-114,123,244-270
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "6f157d2ff311027c76b9f0df28076c9b5e068bd9",
+  "prompts": {},
+  "sessions": {
+    "s_3428f72bd46364": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27d86-4ec0-79e3-9c00-c0d45efecea4",
+        "model": "group/keygate-bb43a640f04c8e55"
+      },
+      "human_author": "laochou.sc <laochou.sc@digital-engine.com>"
+    },
+    "s_5409f507a00737": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a50-e544-7ed0-a4f5-2379c64ab0ef",
+        "model": "group/keygate-bb43a640f04c8e55"
+      },
+      "human_author": "laochou.sc <laochou.sc@digital-engine.com>"
+    }
+  },
+  "trace_turns": {
+    "t_d60b5f07e0f095": 50,
+    "t_eb9bfaac6f350f": 50
+  }
+}
