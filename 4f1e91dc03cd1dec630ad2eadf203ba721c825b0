@@ -1,0 +1,28 @@
+pkg/telemetrystore/oceanbasetelemetrystore/projection_lifecycle_test.go
+  s_7a9926dd12ea45::t_930be4e1e93826 35-43,109,140,170,181,240,305,347,382
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "4f1e91dc03cd1dec630ad2eadf203ba721c825b0",
+  "prompts": {},
+  "sessions": {
+    "s_7a9926dd12ea45": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26566-c1f6-7460-abb4-0044f36205c0",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Haili Zhang <haili.zhang@outlook.com>"
+    }
+  },
+  "trace_turns": {
+    "t_00255f349b9caf": 1,
+    "t_256e794d4f0059": 1,
+    "t_5ed45b079008be": 1,
+    "t_613e62e576c174": 1,
+    "t_849613db839a39": 1,
+    "t_930be4e1e93826": 1,
+    "t_aa7f4d2e21f6d6": 6
+  }
+}

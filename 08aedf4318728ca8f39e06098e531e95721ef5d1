@@ -1,0 +1,32 @@
+pkg/modules/aivision/trace_list_prepared_test.go
+  s_7a9926dd12ea45::t_00bf75694bc161 70-87,193-194,274,458,465,477-478,500-502,758,782
+  s_7a9926dd12ea45::t_f2d4626c8c3bb6 520-551
+  s_7a9926dd12ea45::t_577b762f7932a9 29-32,453-455
+pkg/modules/aivision/trace_list_preparation_integration_test.go
+  s_7a9926dd12ea45::t_00bf75694bc161 27-28,45-47,50-53,56,58-100,116-121,125-128,130-137,141-165
+  s_7a9926dd12ea45::t_577b762f7932a9 48-49,54-55,57,101-115,122-124,129,138-140
+pkg/modules/aivision/trace_list_prepared.go
+  s_7a9926dd12ea45::t_00bf75694bc161 149-153,316,384-413,454,458-476,489,593-616,1056,1106
+  s_7a9926dd12ea45::t_577b762f7932a9 26-29,108,429-435
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "08aedf4318728ca8f39e06098e531e95721ef5d1",
+  "prompts": {},
+  "sessions": {
+    "s_7a9926dd12ea45": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26566-c1f6-7460-abb4-0044f36205c0",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Haili Zhang <haili.zhang@outlook.com>"
+    }
+  },
+  "trace_turns": {
+    "t_00bf75694bc161": 1,
+    "t_577b762f7932a9": 1,
+    "t_f2d4626c8c3bb6": 1
+  }
+}

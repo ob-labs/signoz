@@ -1,0 +1,23 @@
+pkg/modules/aivision/read_model.go
+  s_b660923147d026::t_5636d8bd673d6b 97,100,103,110
+pkg/modules/aivision/read_model_metadata.go
+  s_b660923147d026::t_a318ebbd629c16 6,47,55,62
+pkg/telemetrystore/oceanbasetelemetrystore/projection_lifecycle_test.go
+  s_b660923147d026::t_82eb07c245c292 45,356-364,372
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "56dd638a3be9ccfdedb817455b91360dfad6bf7e",
+  "prompts": {},
+  "sessions": {
+    "s_b660923147d026": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a279bf-e0ae-7101-8c0e-5b257f296a05",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Haili Zhang <haili.zhang@outlook.com>"
+    }
+  }
+}

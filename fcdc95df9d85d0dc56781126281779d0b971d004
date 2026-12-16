@@ -1,0 +1,63 @@
+pkg/modules/aivision/trace_list_preparation_integration_test.go
+  s_7a9926dd12ea45::t_635652b70398a7 255-318,359,393-416
+pkg/modules/aivision/module_test.go
+  s_7a9926dd12ea45::t_4820ed31381570 119,133,135-139
+pkg/ingest/trace_list_preparation.go
+  s_7a9926dd12ea45::t_20bc8a50f67c8d 10,31,42-57
+pkg/modules/aivision/read_model.go
+  s_7a9926dd12ea45::t_9fa43a845aa8f6 218,231-236
+pkg/modules/aivision/trace_list_partial_test.go
+  s_7a9926dd12ea45::t_d22bc7e55f415c 1-95
+pkg/modules/aivision/read_model_source_page.go
+  s_7a9926dd12ea45::t_80018c56b7663f 20,151
+pkg/modules/aivision/trace_list_prepared.go
+  s_7a9926dd12ea45::t_021b36391bf629 46-48,59,185-258,271-273,465-467,644,772-775,777-781,804-810,815-823,868,895,897,917-918,943-949,966-967,974,981,985,990-995,1000-1002,1008,1015-1016,1022,1025-1026,1031,1037-1038,1051,1429-1435
+pkg/modules/aivision/trace_list_prepared_test.go
+  s_7a9926dd12ea45::t_c793811d262b26 835-837,839,844,846-848
+pkg/modules/aivision/trace_list_metadata_test.go
+  s_7a9926dd12ea45::t_ded66b9fd193a8 1-27,29-30,126,128-129
+  s_7a9926dd12ea45::t_c7f9badcac3b41 28,31-125,127
+pkg/apiserver/signozapiserver/aivision_source_page_test.go
+  s_7a9926dd12ea45::t_64d6e388933bb4 38
+pkg/modules/aivision/trace_list_metadata.go
+  s_7a9926dd12ea45::t_c7f9badcac3b41 53
+  s_7a9926dd12ea45::t_4f33567eb64ad0 1-52,54-143
+pkg/modules/aivision/native_test.go
+  s_7a9926dd12ea45::t_7f638bedbb6d64 9-14
+pkg/modules/aivision/testdata/trace_list_preparation_probe.py
+  s_7a9926dd12ea45::t_a75dfa3bba8679 130-170
+docs/api/openapi.yml
+  s_7a9926dd12ea45::t_8b7860101965f1 12029-12088
+pkg/modules/aivision/handler.go
+  s_7a9926dd12ea45::t_ada49a5f3b9783 272-273
+pkg/modules/aivision/trace_detail_isolation_test.go
+  s_7a9926dd12ea45::t_3c6bdc9957d3b4 1-141
+pkg/modules/aivision/trace_list_ready_page_test.go
+  s_7a9926dd12ea45::t_aa79134718ee4b 37,132,138-140,151,153-154,156-157,159
+pkg/modules/aivision/native.go
+  s_7a9926dd12ea45::t_ada49a5f3b9783 54,86-90,184-190,247,261,264-266,278-283,290,391-396,404,421,434,491,1645,1648
+  s_7a9926dd12ea45::t_f39aa2bf0074d9 489-490,634,637,1629-1637,1641-1644,1646-1647,1649
+pkg/modules/aivision/trace_content_limit_test.go
+  s_7a9926dd12ea45::t_6dfca2d8deacee 1-81
+pkg/apiserver/signozapiserver/aivision.go
+  s_7a9926dd12ea45::t_90c091b975996f 35
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "fcdc95df9d85d0dc56781126281779d0b971d004",
+  "prompts": {},
+  "sessions": {
+    "s_7a9926dd12ea45": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26566-c1f6-7460-abb4-0044f36205c0",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Haili Zhang <haili.zhang@outlook.com>"
+    }
+  },
+  "trace_turns": {
+    "t_c7f9badcac3b41": 3
+  }
+}

@@ -1,0 +1,19 @@
+pkg/modules/aivision/module_test.go
+  s_68f3f4759d36d1::t_8d7a9798b1f88a 293-294,296,298
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1346fd208e63a91fc7ab136e5a5f91c3942daad6",
+  "prompts": {},
+  "sessions": {
+    "s_68f3f4759d36d1": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a12f42-b296-7130-a6e5-0708f49272de",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "chuixue <2960494764@qq.com>"
+    }
+  }
+}

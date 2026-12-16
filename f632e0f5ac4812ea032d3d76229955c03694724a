@@ -1,0 +1,19 @@
+pkg/modules/aivision/native.go
+  s_8ee806b515191f::t_9dca8d29c5c546 12-13,213
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f632e0f5ac4812ea032d3d76229955c03694724a",
+  "prompts": {},
+  "sessions": {
+    "s_8ee806b515191f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1a57f-fb18-7542-b1e4-399633467ad0",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "chuixue <2960494764@qq.com>"
+    }
+  }
+}

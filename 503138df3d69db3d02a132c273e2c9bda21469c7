@@ -1,0 +1,49 @@
+pkg/modules/aivision/session_page_batch_test.go
+  s_60d6b35c840a77::t_6a307a91e9d065 8,19-24,29,32-38,48
+  s_60d6b35c840a77::t_17ec45d325a482 42
+pkg/modules/aivision/pricing_inventory.go
+  s_60d6b35c840a77::t_3d75f7053dd7ee 4,101-104
+  s_60d6b35c840a77::t_9259a2fb079c06 66-73
+pkg/modules/aivision/trace_statistics.go
+  s_60d6b35c840a77::t_82c264ad873e94 100-102
+pkg/modules/aivision/read_model_metadata_test.go
+  s_60d6b35c840a77::t_60ac341ee6e521 56-61,64-66,69-70
+  s_60d6b35c840a77::t_5dbca3f5bd2058 62-63,67-68
+pkg/modules/aivision/read_model_content_test.go
+  s_60d6b35c840a77::t_926f447e473acf 57-84,86-101
+  s_60d6b35c840a77::t_17ec45d325a482 85
+pkg/modules/aivision/read_model_metadata.go
+  s_60d6b35c840a77::t_0119db7caae1f2 5-6,9-12,16-18
+pkg/modules/aivision/session_read_model_integration_test.go
+  s_60d6b35c840a77::t_80e63d9197023d 148,150-151,160-187,189,196-201,204-208
+  s_60d6b35c840a77::t_0d3d953ce9daaa 152-155
+  s_60d6b35c840a77::t_2c7cec7a0e7c83 133-147,149,156-159,188,190-195,202-203,209-213
+pkg/modules/aivision/pricing_inventory_integration_test.go
+  s_60d6b35c840a77::t_f40dc6d238b5a4 95-97,246-266,270-275,279-294,299,301-330,333-349
+  s_60d6b35c840a77::t_c4d987215e8d60 267-269,276-278,295-298,300,331-332
+  s_60d6b35c840a77::t_495002509b3a9d 350
+pkg/modules/aivision/read_model.go
+  s_60d6b35c840a77::t_0119db7caae1f2 1230-1241,1244-1250,1254,1264-1266
+pkg/modules/aivision/trace_window.go
+  s_60d6b35c840a77::t_9259a2fb079c06 19
+pkg/modules/aivision/trace_statistics_test.go
+  s_60d6b35c840a77::t_d35bb9cd911417 35-50
+pkg/modules/aivision/session_read_model.go
+  s_60d6b35c840a77::t_0119db7caae1f2 329,347,350-354,359-371,512-513
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "503138df3d69db3d02a132c273e2c9bda21469c7",
+  "prompts": {},
+  "sessions": {
+    "s_60d6b35c840a77": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a22f80-8a5f-7652-980a-712946a6f798",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "Haili Zhang <haili.zhang@outlook.com>"
+    }
+  }
+}

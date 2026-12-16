@@ -1,0 +1,42 @@
+pkg/modules/aivision/native.go
+  s_723ca519527489::t_209568fad57f8d 381,386,686,719,722,728-731,736-740,742,744-745,749,751,759,764,776-777,788,867-869,1616,1795
+pkg/modules/aivision/pilot_dashboard.go
+  s_5409f507a00737::t_434489c0da1919 1-329
+pkg/modules/aivision/codex_dashboard.go
+  s_723ca519527489::t_209568fad57f8d 28,43,45,176,201,226,242-245,276
+pkg/modules/aivision/pilot_dashboard_test.go
+  s_5409f507a00737::t_434489c0da1919 1-93
+pkg/modules/aivision/dashboard_families.go
+  s_723ca519527489::t_209568fad57f8d 108,183-192,194,196,198,209-210,214,221-225,227,229-230,237-238,242,259-260,291,377,402,430,481,493,659-681
+  s_723ca519527489::t_c8efa14dcb86dc 682
+pkg/modules/aivision/dashboard_families_test.go
+  s_723ca519527489::t_209568fad57f8d 228-266
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "35ce3cacbdc2bb60ff83859955fa1edf09b91f03",
+  "prompts": {},
+  "sessions": {
+    "s_5409f507a00737": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27a50-e544-7ed0-a4f5-2379c64ab0ef",
+        "model": "coteam/gpt-6.3-astra"
+      },
+      "human_author": "laochou.sc <laochou.sc@digital-engine.com>"
+    },
+    "s_723ca519527489": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27775-e234-7170-bc32-6f51b9442b8e",
+        "model": "laochou3/gpt-6.3-astra"
+      },
+      "human_author": "laochou.sc <laochou.sc@digital-engine.com>"
+    }
+  },
+  "trace_turns": {
+    "t_209568fad57f8d": 11,
+    "t_434489c0da1919": 13
+  }
+}

@@ -1,0 +1,19 @@
+pkg/modules/aivision/testdata/trace_list_filter_probe.py
+  s_28c4d7a852f39f::t_632aa96cb547cc 20,24,46-68,230,236-238
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "bd2175aa49c654fb8eb24ec8af47b4793d6fc894",
+  "prompts": {},
+  "sessions": {
+    "s_28c4d7a852f39f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26566-0892-7cf2-958e-d6323d4bfc9e",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "Haili Zhang <haili.zhang@outlook.com>"
+    }
+  }
+}

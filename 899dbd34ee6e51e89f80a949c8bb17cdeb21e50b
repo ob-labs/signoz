@@ -1,0 +1,23 @@
+pkg/modules/aivision/native.go
+  s_1d095e5afd302f::t_d30328429b46aa 960,966
+  s_1d095e5afd302f::t_7fb68e4cd546cc 964-965
+pkg/modules/aivision/skill_spans_integration_test.go
+  s_1d095e5afd302f::t_7fb68e4cd546cc 94-105,108-124
+  s_1d095e5afd302f::t_4106496eb7f444 106-107
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.4",
+  "base_commit_sha": "899dbd34ee6e51e89f80a949c8bb17cdeb21e50b",
+  "prompts": {},
+  "sessions": {
+    "s_1d095e5afd302f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23a94-4ad7-7ae2-9852-933477aed4be",
+        "model": "keygate-primary/gpt-6.2-sol"
+      },
+      "human_author": "laochou.sc <laochou.sc@digital-engine.com>"
+    }
+  }
+}

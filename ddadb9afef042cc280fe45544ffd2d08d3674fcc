@@ -1,0 +1,21 @@
+pkg/modules/aivision/native.go
+  s_7a9926dd12ea45::t_58dbc638c26c56 380-384
+pkg/modules/aivision/trace_page_integration_test.go
+  s_7a9926dd12ea45::t_f630b12ce5fa38 200-213
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ddadb9afef042cc280fe45544ffd2d08d3674fcc",
+  "prompts": {},
+  "sessions": {
+    "s_7a9926dd12ea45": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26566-c1f6-7460-abb4-0044f36205c0",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Haili Zhang <haili.zhang@outlook.com>"
+    }
+  }
+}

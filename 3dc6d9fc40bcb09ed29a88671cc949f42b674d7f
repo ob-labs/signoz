@@ -1,0 +1,32 @@
+pkg/modules/aivision/handler.go
+  s_8ee806b515191f::t_136a132d299bc6 218
+  s_8ee806b515191f::t_6750d7097ca4b2 212-217,284
+  s_8ee806b515191f::t_9db55010a2ed98 269
+  s_8ee806b515191f::t_11a350c1eb2441 281-282
+  s_8ee806b515191f::t_1687701236f3ec 283
+pkg/modules/aivision/module_test.go
+  s_8ee806b515191f::t_37bb9e58dbdbe5 8,13,18-19,22-25,29-62
+  s_8ee806b515191f::t_abb9bb6aed6215 63-64
+pkg/modules/aivision/types.go
+  s_8ee806b515191f::t_7c9efc3abf1d57 51-59
+  s_8ee806b515191f::t_136a132d299bc6 33,60
+pkg/modules/aivision/native.go
+  s_8ee806b515191f::t_11a350c1eb2441 45,71-87,89-93,95-106,172-179,187-189,191,200-213,215
+  s_8ee806b515191f::t_05a5bc2d8493c8 88,94
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3dc6d9fc40bcb09ed29a88671cc949f42b674d7f",
+  "prompts": {},
+  "sessions": {
+    "s_8ee806b515191f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1a57f-fb18-7542-b1e4-399633467ad0",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "chuixue <2960494764@qq.com>"
+    }
+  }
+}

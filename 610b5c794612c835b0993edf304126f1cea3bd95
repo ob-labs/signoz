@@ -1,0 +1,30 @@
+pkg/modules/aivision/native.go
+  h_84b25c2fba2fa1 28
+pkg/modules/aivision/read_model.go
+  h_84b25c2fba2fa1 403,432,931-933,1137-1198,1300-1313,1326,1405-1407
+pkg/modules/aivision/read_model_integration_test.go
+  h_84b25c2fba2fa1 51-57,62-70,122-148
+pkg/modules/aivision/trace_page.go
+  h_84b25c2fba2fa1 21,35,51,151-161,167-169,172-173,399-405,422-454,624-626,661-666,708,717
+pkg/modules/aivision/trace_page_integration_test.go
+  h_84b25c2fba2fa1 80-131,647,674,682-686
+pkg/modules/aivision/trace_page_test.go
+  h_84b25c2fba2fa1 228
+pkg/modules/aivision/trace_window.go
+  h_84b25c2fba2fa1 21,48-53,124-147,149-151,173-185,362-364
+pkg/modules/aivision/trace_window_integration_test.go
+  h_84b25c2fba2fa1 81-128
+pkg/modules/aivision/trace_window_test.go
+  h_84b25c2fba2fa1 173-182
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "610b5c794612c835b0993edf304126f1cea3bd95",
+  "prompts": {},
+  "humans": {
+    "h_84b25c2fba2fa1": {
+      "author": "chuixue <2960494764@qq.com>"
+    }
+  }
+}

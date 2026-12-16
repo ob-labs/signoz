@@ -1,0 +1,102 @@
+pkg/modules/aivision/native.go
+  s_7a9926dd12ea45::t_54610fab20018a 48
+  s_7a9926dd12ea45::t_c6cd326fb8753c 49
+pkg/telemetrystore/oceanbasetelemetrystore/projection_lifecycle_test.go
+  s_7a9926dd12ea45::t_8ace64fb6a47d8 399
+  s_7a9926dd12ea45::t_98ab82bcebe381 35-55,58-86,91,107,177,311,359,373-398
+pkg/modules/aivision/read_model_topics.go
+  s_7a9926dd12ea45::t_6fc017ad279e3f 8,38,82,119
+  s_7a9926dd12ea45::t_c6cd326fb8753c 39-53
+  s_7a9926dd12ea45::t_54610fab20018a 1-7,9-37,54-61,63-64,86-118,120-142,144,146-148,160-180
+  s_7a9926dd12ea45::t_212d5808ad7943 62,65-81,83-85,143,145,149-159
+pkg/modules/aivision/trace_list_preparation_integration_test.go
+  s_7a9926dd12ea45::t_2e4e6d23f9fb19 281-282
+pkg/modules/aivision/read_model.go
+  s_7a9926dd12ea45::t_212d5808ad7943 1283
+  s_7a9926dd12ea45::t_45fdeb45346391 1433-1435,1437
+  s_7a9926dd12ea45::t_54610fab20018a 121-124,130,132,414-419,450-459,625,673-682,717-719,1007-1011,1181,1227-1233,1241-1242,1272-1273,1276,1288,1290-1292,1320-1321,1323-1325,1328-1330,1361-1365,1372,1390,1400,1409-1415,1462-1464
+  s_7a9926dd12ea45::t_6fc017ad279e3f 129
+  s_7a9926dd12ea45::t_fdfafd79cf6834 125-128,1004-1005,1403-1404
+  s_7a9926dd12ea45::t_c6cd326fb8753c 16,131,210,423,443-449,1000-1003,1006,1179-1180,1234-1240,1274-1275,1277-1282,1284-1286,1289,1322,1366-1369,1401-1402,1405-1408,1416,1459-1461
+pkg/modules/aivision/read_model_batch_source.go
+  s_7a9926dd12ea45::t_454c4615f47df8 195-210,212,229-234,239,241-245,247
+pkg/modules/aivision/trace_list_ready_page_test.go
+  s_7a9926dd12ea45::t_0e9754132f29aa 9-10,37,102-150,152-153,155-157
+  s_7a9926dd12ea45::t_6fc017ad279e3f 151,154
+  s_7a9926dd12ea45::t_db9a68788e67ae 1-8,11-36,38-101,158-161
+pkg/ingest/trace_projection_summary.go
+  s_7a9926dd12ea45::t_dc5791dcb87956 24-27,140
+  s_7a9926dd12ea45::t_ad05a44fd4de63 28-29,68-80,82-90,107-108,123-139
+pkg/ingest/trace_projection_summary_test.go
+  s_7a9926dd12ea45::t_98ab82bcebe381 54,57,65-69,76,78-83,85-113,123-131,142,153,163,189,216,259-262,270-310,312
+  s_7a9926dd12ea45::t_4c1efe4c40910f 53,55-56,58-64,70-75,77,84,311,313-315
+pkg/modules/aivision/session_read_model.go
+  s_7a9926dd12ea45::t_6b43a387dcfc26 509
+pkg/modules/aivision/read_model_integration_test.go
+  s_7a9926dd12ea45::t_6b43a387dcfc26 173-174,183-196
+  s_7a9926dd12ea45::t_c09fc99b17ffb8 151-172,175-182,197-213
+  s_7a9926dd12ea45::t_24da209da987c3 138-150
+pkg/modules/aivision/trace_window.go
+  s_7a9926dd12ea45::t_54610fab20018a 269
+pkg/modules/aivision/trace_list_prepared_test.go
+  s_7a9926dd12ea45::t_0075cff3908e67 408,752,762-763,780-797,804-821,918
+  s_7a9926dd12ea45::t_f5b62078dccaeb 33-34,415-485,497-499,560-569,655,667,672,704,707,709-711,715,766,768-769,798-803
+pkg/modules/aivision/read_model_capabilities_test.go
+  s_7a9926dd12ea45::t_c6cd326fb8753c 27
+pkg/modules/aivision/read_model_batch_source_test.go
+  s_7a9926dd12ea45::t_886aaeb6efef30 1-89
+pkg/modules/aivision/trace_transport.go
+  s_7a9926dd12ea45::t_454c4615f47df8 108-109,115
+pkg/modules/aivision/testdata/trace_list_filter_probe.py
+  s_7a9926dd12ea45::t_2e4e6d23f9fb19 88-89,120,159,177,181,231,237-239,245
+pkg/telemetrystore/oceanbasetelemetrystore/provider.go
+  s_7a9926dd12ea45::t_9083ca8206c12e 129,133
+  s_7a9926dd12ea45::t_ad05a44fd4de63 134-138
+pkg/modules/aivision/read_model_topics_test.go
+  s_7a9926dd12ea45::t_6b43a387dcfc26 5,72-84
+  s_7a9926dd12ea45::t_c09fc99b17ffb8 1-4,6-71,85-86,92,107-108
+  s_7a9926dd12ea45::t_61d084615f9a8c 87-91,93-106
+pkg/modules/aivision/trace_list_prepared.go
+  s_7a9926dd12ea45::t_54610fab20018a 1216
+  s_7a9926dd12ea45::t_f5b62078dccaeb 28-30,1096-1097,1185,1187,1208-1212
+  s_7a9926dd12ea45::t_a56842e2ff3d4e 46-49,857-859,861,863-868,870-872,874-881,883-884,887-888,890,895,897-899,901,903,906-909,911,914-917,928-938,1213
+  s_7a9926dd12ea45::t_0075cff3908e67 860,862,869,873,885-886,889,893-894,896,900,902,905,910,912-913,939,996,999,1009-1011,1017,1021,1069,1118-1133,1193-1196,1214,1238-1245
+  s_7a9926dd12ea45::t_0e9754132f29aa 13,313-322,333-343,358-359,776-784,789-790,810,853-856,891-892
+  s_7a9926dd12ea45::t_212d5808ad7943 998,1068,1076-1080,1111-1117,1188-1192,1228-1237
+  s_7a9926dd12ea45::t_6fc017ad279e3f 811-815,849-852,882,904
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "8c46c9f581865305ea6a80a48b0b08e3a2eb0077",
+  "prompts": {},
+  "sessions": {
+    "s_7a9926dd12ea45": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26566-c1f6-7460-abb4-0044f36205c0",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Haili Zhang <haili.zhang@outlook.com>"
+    }
+  },
+  "trace_turns": {
+    "t_0075cff3908e67": 2,
+    "t_0e9754132f29aa": 2,
+    "t_212d5808ad7943": 2,
+    "t_24da209da987c3": 1,
+    "t_2e4e6d23f9fb19": 1,
+    "t_454c4615f47df8": 2,
+    "t_45fdeb45346391": 1,
+    "t_54610fab20018a": 17,
+    "t_6b43a387dcfc26": 17,
+    "t_6fc017ad279e3f": 1,
+    "t_886aaeb6efef30": 2,
+    "t_98ab82bcebe381": 2,
+    "t_ad05a44fd4de63": 2,
+    "t_c09fc99b17ffb8": 17,
+    "t_c6cd326fb8753c": 17,
+    "t_db9a68788e67ae": 2,
+    "t_f5b62078dccaeb": 2
+  }
+}

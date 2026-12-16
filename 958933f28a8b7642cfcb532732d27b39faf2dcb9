@@ -1,0 +1,41 @@
+docs/api/openapi.yml
+  s_7a9926dd12ea45::t_481dc51fb2d4d8 12379-12441
+pkg/modules/aivision/trace_recovery_integration_test.go
+  s_7a9926dd12ea45::t_856137cd468a1e 1-167,169-232,234-242,246-254
+  s_7a9926dd12ea45::t_bf624da64f3c52 168,233,243-245
+pkg/apiserver/signozapiserver/aivision.go
+  s_7a9926dd12ea45::t_856137cd468a1e 35,82,84-86
+pkg/modules/aivision/trace_recovery_failures_test.go
+  s_7a9926dd12ea45::t_e02612e344745d 1-134
+pkg/apiserver/signozapiserver/aivision_source_page_test.go
+  s_7a9926dd12ea45::t_d2e3dda2e713ea 38-51
+pkg/modules/aivision/native.go
+  s_7a9926dd12ea45::t_08aad4a443a8d2 52
+pkg/modules/aivision/read_model.go
+  s_7a9926dd12ea45::t_6d6ae4e920117b 205,325-327
+pkg/modules/aivision/session_recovery.go
+  s_7a9926dd12ea45::t_61efa2b8df9728 17,86-89,99,195,222-229,241-254,287-289
+pkg/modules/aivision/trace_recovery_test.go
+  s_7a9926dd12ea45::t_80e2e647f91400 1-57
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "958933f28a8b7642cfcb532732d27b39faf2dcb9",
+  "prompts": {},
+  "sessions": {
+    "s_7a9926dd12ea45": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a26566-c1f6-7460-abb4-0044f36205c0",
+        "model": "gpt-6.2-astra"
+      },
+      "human_author": "Haili Zhang <haili.zhang@outlook.com>"
+    }
+  },
+  "trace_turns": {
+    "t_481dc51fb2d4d8": 3,
+    "t_856137cd468a1e": 3,
+    "t_e02612e344745d": 3
+  }
+}
