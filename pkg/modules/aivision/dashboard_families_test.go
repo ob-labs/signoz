@@ -225,3 +225,42 @@ func assertDashboardColumns(t *testing.T, columns []dashboardColumn, required []
 		}
 	}
 }
+
+func TestTelemetryDashboardReasoningBucketStaysUnreported(t *testing.T) {
+	store := &oceanBaseStore{cfg: config{TablePrefix: "verify", MaxLimit: 100}}
+	// Optional bucket: only reported rows are summed and an unreported group
+	// stays NULL instead of being coalesced into a measured zero.
+	reported := `SUM(COALESCE(CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(attributes, '$."agentic.usage.reasoning_tokens"')), '') AS DECIMAL(38,9)), CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(attributes, '$."gen_ai.usage.reasoning_tokens"')), '') AS DECIMAL(38,9)), CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(attributes, '$."gen_ai.usage.output_reasoning_tokens"')), '') AS DECIMAL(38,9)), CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(attributes, '$."gen_ai.usage.reasoning.output_tokens"')), '') AS DECIMAL(38,9)))) AS reasoning_tokens`
+	for _, queryKey := range []string{"common.dashboard.summary", "common.tokens.timeseries", "common.models.summary"} {
+		t.Run(queryKey, func(t *testing.T) {
+			statement, handled, err := buildTelemetryDashboardStatement(
+				store,
+				dashboardRequest{QueryKey: queryKey, Params: map[string]any{"step_ms": 60_000}},
+				"org_id = ? AND space_id = ?",
+				[]any{"default", "space-7"},
+			)
+			if err != nil || !handled {
+				t.Fatalf("handled=%v err=%v", handled, err)
+			}
+			if !strings.Contains(statement.SQL, reported) {
+				t.Fatalf("reasoning bucket is not summed from reported rows: %s", statement.SQL)
+			}
+			if strings.Contains(statement.SQL, "COALESCE("+reported) {
+				t.Fatalf("reasoning bucket is coalesced into zero: %s", statement.SQL)
+			}
+		})
+	}
+	// A family that never reports reasoning keeps the bucket NULL as well.
+	statement, handled, err := buildTelemetryDashboardStatement(
+		store,
+		dashboardRequest{QueryKey: "claude_code.dashboard.summary"},
+		"org_id = ? AND space_id = ?",
+		[]any{"default", "space-7"},
+	)
+	if err != nil || !handled {
+		t.Fatalf("handled=%v err=%v", handled, err)
+	}
+	if !strings.Contains(statement.SQL, "SUM(NULL) AS reasoning_tokens") {
+		t.Fatalf("family without reasoning keys should emit an unreported bucket: %s", statement.SQL)
+	}
+}

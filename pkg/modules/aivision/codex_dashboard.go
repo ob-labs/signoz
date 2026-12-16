@@ -25,6 +25,7 @@ func buildCodexDashboardStatement(store *oceanBaseStore, request dashboardReques
 	appVersion := codexStringAttributeSQL("app.version")
 	terminalType := codexStringAttributeSQL("terminal.type")
 	toolName := codexStringAttributeSQL("tool_name")
+	toolResult := pilotExecutedToolSQL(eventName + ` = 'codex.tool_result'`)
 	decision := codexStringAttributeSQL("decision")
 	username := codexUsernameSQL()
 
@@ -39,9 +40,9 @@ func buildCodexDashboardStatement(store *oceanBaseStore, request dashboardReques
 ` + logTokenTotalSQL("input_token_count") + ` AS input_tokens,
 ` + logTokenTotalSQL("output_token_count") + ` AS output_tokens,
 ` + logTokenTotalSQL("cached_token_count") + ` AS cache_read_tokens,
-0 AS cache_creation_tokens,
+SUM(` + logOptionalNumberAttributeSQL("cache_creation_tokens") + `) AS cache_creation_tokens,
 COALESCE(SUM(CASE WHEN ` + apiRequest + ` THEN ` + logNumberAttributeSQL("duration_ms") + ` ELSE 0 END), 0) AS active_time_ms,
-COALESCE(SUM(CASE WHEN ` + apiRequest + ` THEN 1 ELSE 0 END), 0) AS request_count
+COALESCE(SUM(CASE WHEN ` + apiRequest + ` THEN 1 ELSE 0 END), 0) AS request_count, ` + pilotDashboardCoverageSQL() + `
 FROM ` + table + ` WHERE ` + where
 		statement.Args = cloneDashboardArgs(args)
 		statement.Columns = dashboardColumns("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens", "active_time_ms", "request_count")
@@ -172,7 +173,7 @@ FROM ` + table + ` WHERE ` + where + ` AND ` + apiRequest
 		statement.SQL = `SELECT
 ` + dashboardBucketSQL() + ` AS time,
 ` + model + ` AS model,
-COALESCE(AVG(` + logOptionalNumberAttributeSQL("duration_ms") + `), 0) AS value
+` + pilotAverageDurationSQL(pilotModelDurationSQL(table, pilotRequestEvents, logOptionalNumberAttributeSQL("duration_ms"), logOptionalNumberAttributeSQL("duration_ms"))) + ` AS value
 FROM ` + table + ` WHERE ` + where + ` AND ` + apiRequest + `
 GROUP BY time, model ORDER BY time ASC, model ASC`
 		statement.Args = prependDashboardStep(args, step)
@@ -197,7 +198,7 @@ GROUP BY time, model ORDER BY time ASC, model ASC`
 (timestamp DIV 1000000) AS time,
 ` + sessionID + ` AS session_id,
 ` + model + ` AS model,
-` + logNumberAttributeSQL("duration_ms") + ` AS cost_ms,
+` + pilotModelDurationSQL(table, pilotRequestEvents, logOptionalNumberAttributeSQL("duration_ms"), logNumberAttributeSQL("duration_ms")) + ` AS cost_ms,
 ` + codexEndpointSQL() + ` AS endpoint,
 ` + codexStringAttributeSQL("http.response.status_code") + ` AS status_code,
 ` + appVersion + ` AS app_version,
@@ -222,7 +223,7 @@ ORDER BY timestamp DESC LIMIT ?`
 COUNT(*) AS invocation_count,
 COALESCE(AVG(` + logOptionalNumberAttributeSQL("duration_ms") + `), 0) AS avg_duration_ms,
 COALESCE(AVG(` + logOptionalNumberAttributeSQL("tool_result_size_bytes") + `), 0) AS avg_result_size
-FROM ` + table + ` WHERE ` + where + ` AND ` + eventName + ` = 'codex.tool_result'
+FROM ` + table + ` WHERE ` + where + ` AND ` + toolResult + `
 GROUP BY tool_name ORDER BY invocation_count DESC`
 		statement.Args = cloneDashboardArgs(args)
 		statement.Columns = mixedDashboardColumns(
@@ -238,7 +239,10 @@ GROUP BY tool_name ORDER BY invocation_count DESC`
 ` + dashboardBucketSQL() + ` AS time,
 ` + toolName + ` AS tool_name,
 COUNT(*) AS count
-FROM ` + table + ` WHERE ` + where + ` AND ` + eventName + ` = 'codex.tool_decision'
+FROM ` + table + ` WHERE ` + where + ` AND (
+  (` + pilotLogSQL() + ` AND ` + toolResult + `)
+  OR (NOT (` + pilotLogSQL() + `) AND ` + eventName + ` = 'codex.tool_decision')
+)
 GROUP BY time, tool_name ORDER BY time ASC, tool_name ASC`
 		statement.Args = prependDashboardStep(args, step)
 		statement.Columns = timeSeriesColumns(
@@ -269,7 +273,7 @@ GROUP BY time, decision ORDER BY time ASC, decision ASC`
 ` + logNumberAttributeSQL("duration_ms") + ` AS cost_ms,
 ` + appVersion + ` AS app_version,
 ` + terminalType + ` AS terminal_type
-FROM ` + table + ` WHERE ` + where + ` AND ` + eventName + ` = 'codex.tool_result'
+FROM ` + table + ` WHERE ` + where + ` AND ` + toolResult + `
 ORDER BY timestamp DESC LIMIT ?`
 		statement.Args = append(cloneDashboardArgs(args), limit)
 		statement.Columns = mixedDashboardColumns(
