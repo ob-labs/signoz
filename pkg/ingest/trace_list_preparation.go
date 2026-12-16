@@ -7,7 +7,7 @@ import (
 	"github.com/SigNoz/signoz/pkg/errors"
 )
 
-// InitializeTraceListPreparationSchema only creates new bounded-cache tables.
+// InitializeTraceListPreparationSchema maintains the bounded query cache.
 // It does not rebuild canonical projections or alter their maintenance fence.
 func InitializeTraceListPreparationSchema(ctx context.Context, db *sql.DB, prefix string) error {
 	if !tablePrefixPattern.MatchString(prefix) {
@@ -28,7 +28,7 @@ func InitializeTraceListPreparationSchema(ctx context.Context, db *sql.DB, prefi
  org_id VARCHAR(255) NOT NULL, space_id VARCHAR(255) NOT NULL, query_id CHAR(64) NOT NULL,
  trace_id VARCHAR(32) NOT NULL, source_revision BIGINT NOT NULL,
  prepared BOOLEAN NOT NULL DEFAULT FALSE, eligible BOOLEAN NOT NULL DEFAULT FALSE,
- matches_query BOOLEAN NOT NULL DEFAULT FALSE, sort_key VARBINARY(2048) NULL,
+ matches_query BOOLEAN NOT NULL DEFAULT FALSE, summary_state VARCHAR(12) NOT NULL DEFAULT '', sort_key VARBINARY(2048) NULL,
  row_json LONGTEXT NULL, facets_json LONGTEXT NULL, encoded_bytes BIGINT NOT NULL DEFAULT 0,
  PRIMARY KEY(org_id,space_id,query_id,trace_id),
  KEY idx_prepared_page(org_id,space_id,query_id,matches_query,sort_key(512)),
@@ -37,6 +37,22 @@ func InitializeTraceListPreparationSchema(ctx context.Context, db *sql.DB, prefi
 	} {
 		if _, err := db.ExecContext(ctx, query); err != nil {
 			return errors.WrapInternalf(err, errors.CodeInternal, "ensure prepared list schema")
+		}
+	}
+	// One compact state per candidate lets page reads count partial results
+	// without decoding any row bodies. Legacy rows are complete by default.
+	hasState := func() (bool, error) {
+		var n int
+		err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME='summary_state'", prefix+"_trace_list_rows").Scan(&n)
+		return n == 1, err
+	}
+	if ok, err := hasState(); err != nil || ok {
+		return err
+	}
+	if _, err := db.ExecContext(ctx, "ALTER TABLE "+tableName(prefix, "trace_list_rows")+" ADD COLUMN summary_state VARCHAR(12) NOT NULL DEFAULT ''"); err != nil {
+		// A concurrent initializer may already have applied this migration.
+		if ok, checkErr := hasState(); checkErr != nil || !ok {
+			return errors.WrapInternalf(err, errors.CodeInternal, "extend prepared list schema")
 		}
 	}
 	return nil

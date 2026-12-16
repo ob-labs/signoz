@@ -160,9 +160,6 @@ func TestOceanBasePreparedTraceListWorkerRecovery(t *testing.T) {
 // receives fixture bodies; background preparation runs in a separate process.
 func TestOceanBasePreparedTraceList(t *testing.T) {
 	db, prefix, org := newPreparedTraceListDB(t)
-	backend, python := os.Getenv("SIGNOZ_TEST_AIVISION_BACKEND"), os.Getenv("SIGNOZ_TEST_NATIVE_PYTHON")
-	require.NotEmpty(t, backend)
-	require.NotEmpty(t, python)
 	start := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
 	var lastWire string
 	fixture := tracePageIntegrationFixture{db: db, table: "`" + prefix + "_traces`", org: org, start: start, lastWire: &lastWire}
@@ -255,6 +252,70 @@ func TestOceanBasePreparedTraceList(t *testing.T) {
 		require.Greater(t, sourceBytes, int64(512<<20))
 	}
 	t.Logf("source footprint %.2f MiB; original large Trace attributes %.2f MiB; giant root input >20 MiB; %d target Traces", float64(sourceBytes)/(1<<20), float64(largeAttributes)/(1<<20), 42+extra)
+	runPreparedListProbe(t, db, prefix, org, start, extra, "foreground")
+}
+
+// Put a Trace larger than the entire source budget on the second page.
+// Every individual Span is below its own limit. Neither the healthy first
+// page nor the healthy row next to the oversized Trace may be lost.
+func TestOceanBasePreparedTraceListIsolation(t *testing.T) {
+	db, prefix, org := newPreparedTraceListDB(t)
+	ctx := context.Background()
+	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: prefix}}
+	start := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	fixture := tracePageIntegrationFixture{db: db, table: s.tracesTable(), org: org, start: start}
+	var spans []tracePageIntegrationSpan
+	for i := 1; i <= 22; i++ {
+		row, _ := fixture.pair("scope", i)
+		row.resource = map[string]any{"aivision.space.id": "scope", "aivision.agent.id": "agent"}
+		row.attributes["gen_ai.input.messages"] = "healthy"
+		row.start += int64(i)
+		row.end += int64(i)
+		spans = append(spans, row)
+		if i == 1 {
+			for j := 2; j <= 5; j++ {
+				child := row
+				child.parent = row.spanID
+				child.spanID = fmt.Sprintf("%016x", 100+j)
+				spans = append(spans, child)
+			}
+		}
+	}
+	insertPreparedListFixture(t, fixture, spans)
+	_, err := db.Exec("UPDATE "+fixture.table+" SET attributes=JSON_OBJECT('gen_ai.input.messages',REPEAT('x',?)) WHERE trace_id=?", 26<<20, spans[0].traceID)
+	require.NoError(t, err)
+	_, err = s.backfillTraceSources(ctx, org, "scope", 100)
+	require.NoError(t, err)
+	runPreparedListProbe(t, db, prefix, org, start, 0, "isolation")
+
+	// An expired partial proof can recover even without a source revision
+	// change. Keep the valid neighbors instead of rescanning whole pages.
+	var id string
+	require.NoError(t, db.QueryRow("SELECT query_id FROM "+s.readModelTable("trace_list_rows")+" WHERE summary_state='unknown' LIMIT 1").Scan(&id))
+	tx, err := s.beginReadModel(ctx, true)
+	require.NoError(t, err)
+	job, err := s.loadTraceListJob(ctx, tx, org, "scope", id, false)
+	require.NoError(t, tx.Rollback())
+	require.NoError(t, err)
+	require.Equal(t, "ready", job.State)
+	_, err = db.Exec("UPDATE "+s.readModelTable("trace_list_jobs")+" SET expires_at=? WHERE query_id=?", time.Now().Unix()-1, id)
+	require.NoError(t, err)
+	refreshed, err := s.traceListPrepare(ctx, org, job.Request)
+	require.NoError(t, err)
+	require.Equal(t, "preparing", refreshed.(map[string]any)["state"])
+	var remaining string
+	require.NoError(t, db.QueryRow("SELECT trace_id FROM "+s.readModelTable("trace_list_rows")+" WHERE query_id=? AND prepared=FALSE", id).Scan(&remaining))
+	require.Equal(t, spans[0].traceID, remaining)
+	var ready int
+	require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM "+s.readModelTable("trace_list_rows")+" WHERE query_id=? AND prepared=TRUE", id).Scan(&ready))
+	require.Equal(t, 21, ready)
+}
+
+func runPreparedListProbe(t *testing.T, db *sql.DB, prefix, org string, start time.Time, extra int, mode string) {
+	t.Helper()
+	backend, python := os.Getenv("SIGNOZ_TEST_AIVISION_BACKEND"), os.Getenv("SIGNOZ_TEST_NATIVE_PYTHON")
+	require.NotEmpty(t, backend)
+	require.NotEmpty(t, python)
 	cfg := config{Enabled: true, TablePrefix: prefix, MaxQueryRange: 31 * 24 * time.Hour, QueryTimeout: 30 * time.Second, MaxLimit: 10000}
 	h := &handler{backend: &oceanBaseStore{db: db, cfg: cfg}, cfg: cfg}
 	var lock sync.Mutex
@@ -295,7 +356,7 @@ func TestOceanBasePreparedTraceList(t *testing.T) {
 	defer server.Close()
 	script, err := filepath.Abs("testdata/trace_list_preparation_probe.py")
 	require.NoError(t, err)
-	command := exec.Command(python, script, "foreground", server.URL, strconv.FormatInt(start.UnixMilli(), 10), strconv.Itoa(extra))
+	command := exec.Command(python, script, mode, server.URL, strconv.FormatInt(start.UnixMilli(), 10), strconv.Itoa(extra))
 	command.Dir = backend
 	command.Env = append(os.Environ(), "DJANGO_SETTINGS_MODULE=aivision_backend.settings", "E2E_SMOKE=0", "AIVISION_QUERY_MODE=auto")
 	output, err := command.CombinedOutput()
@@ -328,4 +389,28 @@ func insertPreparedListFixture(t *testing.T, f tracePageIntegrationFixture, span
 		require.NoError(t, err)
 	}
 	require.NoError(t, tx.Commit())
+}
+
+// Cardinality is a limit on suggestions. A single prolific Trace and a
+// combination of otherwise valid rows must not suppress the result page.
+func TestOceanBasePreparedTraceListFacetIsolation(t *testing.T) {
+	db, prefix, org := newPreparedTraceListDB(t)
+	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: prefix}}
+	start := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	fixture := tracePageIntegrationFixture{db: db, table: s.tracesTable(), org: org, start: start}
+	var spans []tracePageIntegrationSpan
+	for index, count := range []int{499, 1, 500} {
+		span, _ := fixture.pair("scope", index+1)
+		tags := make([]string, count)
+		for i := range tags {
+			tags[i] = fmt.Sprintf("t-%d-%d", index, i)
+		}
+		span.attributes["langfuse.trace.tags"] = tags
+		span.resource["ant.agent.env"] = "prod"
+		spans = append(spans, span)
+	}
+	insertPreparedListFixture(t, fixture, spans)
+	_, err := s.backfillTraceSources(context.Background(), org, "scope", 100)
+	require.NoError(t, err)
+	runPreparedListProbe(t, db, prefix, org, start, 0, "facets")
 }

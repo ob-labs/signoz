@@ -17,7 +17,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/SigNoz/signoz/pkg/errors"
 	"github.com/SigNoz/signoz/pkg/ingest"
@@ -43,6 +42,9 @@ type traceListPrepareRequest struct {
 	To                int64          `json:"to"`
 	ProjectionContext string         `json:"projection_context"`
 	QuerySpec         map[string]any `json:"query_spec"`
+	// Opt-in changes query identity. Older readers must never receive a
+	// partial result or reuse this worker's indeterminate exclusions.
+	PartialSummaries bool `json:"partial_summaries,omitempty"`
 
 	// Pagination is a response preference. It never enters the job identity
 	// or the stored request, which are shared across pages and facet reads.
@@ -53,6 +55,7 @@ type traceListPreparedRow struct {
 	SourceRevision int64               `json:"source_revision"`
 	Eligible       bool                `json:"eligible"`
 	Matches        bool                `json:"matches"`
+	SummaryState   string              `json:"summary_state,omitempty"`
 	Row            json.RawMessage     `json:"row,omitempty"`
 	Facets         map[string][]string `json:"facets,omitempty"`
 	SortKey        string              `json:"sort_key,omitempty"`
@@ -110,7 +113,13 @@ func traceListQueryID(p traceListPrepareRequest) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(append([]byte(traceListPreparedContract+"\n"+traceListPreparedSemantics+"\n"), raw...))
+	semantics := traceListPreparedSemantics
+	if p.PartialSummaries {
+		// Old opt-in jobs could treat a sort or display overflow as an
+		// undecidable predicate. Leave ordinary prepared jobs reusable.
+		semantics += "/confirmed-matches-v1"
+	}
+	sum := sha256.Sum256(append([]byte(traceListPreparedContract+"\n"+semantics+"\n"), raw...))
 	return hex.EncodeToString(sum[:]), nil
 }
 func traceListScope(p traceListPrepareRequest) map[string]any {
@@ -131,7 +140,7 @@ func traceListFailure(id string, j traceListJob, code int, reason string) map[st
 }
 
 var traceListMetadataKeys = func() map[string]bool {
-	keys := strings.Fields("trace_id name userId session_id environment environmentSource start_time_unix_nano end_time_unix_nano duration_ms status_code span_count usage coverage costCoverage reportedUsage rootObservationId rootSelectionReason missingParentIds input_tokens output_tokens total_tokens attributes.gen_ai.span.kind attributes.gen_ai.request.model attributes.gen_ai.usage.input_tokens attributes.gen_ai.usage.output_tokens attributes.gen_ai.usage.total_tokens attributes.langfuse.trace.tags resource.attributes.ant.agent.env resource.attributes.ant.agent.scene resource.attributes.aivision.agent.id resource.attributes.aivision.space.id resource.attributes.ant.agent.product attributes.ant.username attributes.gen_ai.tool.call.name attributes.gen_ai.operation.name attributes.gen_ai.provider.name _traceTags _sceneValues _contentComplete ioPreview sourceRevision")
+	keys := strings.Fields("trace_id name userId session_id environment environmentSource start_time_unix_nano end_time_unix_nano duration_ms status_code root_status root_end_time_unix_nano root_error_marked span_count usage coverage costCoverage reportedUsage rootObservationId rootSelectionReason missingParentIds input_tokens output_tokens total_tokens attributes.gen_ai.span.kind attributes.gen_ai.request.model attributes.gen_ai.usage.input_tokens attributes.gen_ai.usage.output_tokens attributes.gen_ai.usage.total_tokens attributes.langfuse.trace.tags resource.attributes.ant.agent.env resource.attributes.ant.agent.scene resource.attributes.aivision.agent.id resource.attributes.aivision.space.id resource.attributes.ant.agent.product attributes.ant.username attributes.gen_ai.tool.call.name attributes.gen_ai.operation.name attributes.gen_ai.provider.name _traceTags _sceneValues _contentComplete ioPreview sourceRevision")
 	result := map[string]bool{}
 	for _, key := range keys {
 		result[key] = true
@@ -178,6 +187,119 @@ func validTraceListSources(value any) bool {
 	return true
 }
 
+// Only a size-limited display row can retain a match proved on the complete
+// source. Publication checks its revision against both the manifest and source.
+func validPartialTraceMatch(row map[string]any, revision int64, scope *traceListPrepareRequest) bool {
+	proof, confirmed := row["_confirmedMatchRevision"]
+	sources, hasSources := row["_matchedContentSources"]
+	if !confirmed {
+		return !hasSources
+	}
+	number, _ := proof.(json.Number)
+	if n, err := number.Int64(); err != nil || n < 1 || n != revision || row["summaryReason"] != "summary_row_capacity" {
+		return false
+	}
+	if hasSources && !validTraceListSources(sources) {
+		return false
+	}
+	// The first validation pass runs before the job's permission scope is loaded.
+	if scope == nil {
+		return true
+	}
+	media, contentQuery := scope.QuerySpec["_allow_sensitive_media"]
+	if !hasSources {
+		return !contentQuery
+	}
+	allowMedia, ok := media.(bool)
+	if !ok {
+		return false
+	}
+	if !allowMedia {
+		for _, item := range sources.([]any) {
+			if _, file := item.(map[string]any)["direction"]; file {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func validatePartialTraceRow(p traceListPreparedRow, scope *traceListPrepareRequest) error {
+	if scope != nil && !scope.PartialSummaries || !p.Eligible || len(p.Facets) != 0 || (p.SummaryState != "partial" && p.SummaryState != "unknown") {
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid partial summary state")
+	}
+	if !p.Matches {
+		if len(p.Row) != 0 || p.SortKey != "" {
+			return errors.NewInvalidInputf(errors.CodeInvalidInput, "unexpected excluded summary data")
+		}
+		return nil
+	}
+	row, err := tracePageJSON(string(p.Row))
+	if err != nil || p.SummaryState != "partial" || row["summaryPartial"] != true || row["trace_id"] != p.TraceID {
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid partial summary")
+	}
+	reason, _ := row["summaryReason"].(string)
+	switch reason {
+	case "source_trace_payload_limit", "source_memory_budget", "source_span_capacity", "summary_row_capacity", "sort_key_capacity", "content_inspection_limit":
+	default:
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid partial summary reason")
+	}
+	if !validPartialTraceMatch(row, p.SourceRevision, scope) {
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid partial summary match evidence")
+	}
+	for key := range row {
+		switch key {
+		case "trace_id", "name", "start_time_unix_nano", "end_time_unix_nano", "duration_ms", "status_code", "span_count",
+			"resource.attributes.aivision.space.id", "resource.attributes.aivision.agent.id", "summaryPartial", "summaryReason",
+			"_confirmedMatchRevision", "_matchedContentSources":
+		default:
+			return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid partial summary field")
+		}
+	}
+	space, _ := row["resource.attributes.aivision.space.id"].(string)
+	agent, _ := row["resource.attributes.aivision.agent.id"].(string)
+	if space == "" || len(space) > 255 || strings.TrimSpace(agent) == "" || len(agent) > 255 {
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "missing partial summary identity")
+	}
+	startText, _ := row["start_time_unix_nano"].(string)
+	endText, _ := row["end_time_unix_nano"].(string)
+	start, startErr := strconv.ParseUint(startText, 10, 64)
+	end, endErr := strconv.ParseUint(endText, 10, 64)
+	if startErr != nil || endErr != nil || len(startText) > 20 || len(endText) > 20 {
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid partial summary timestamp")
+	}
+	if scope != nil && (space != scope.SpaceID || scope.AgentUUID != "" && agent != scope.AgentUUID ||
+		start < uint64(scope.From)*1000000 || start >= uint64(scope.To)*1000000) {
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid partial summary scope")
+	}
+	if value, exists := row["name"]; exists {
+		if name, ok := value.(string); !ok || strings.TrimSpace(name) == "" || len(name) > 512 {
+			return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid partial summary name")
+		}
+	}
+	if value, exists := row["status_code"]; exists {
+		num, _ := value.(json.Number)
+		if status, err := num.Int64(); err != nil || status < 0 || status > 2 {
+			return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid partial summary status")
+		}
+	}
+	count, _ := row["span_count"].(json.Number)
+	if n, err := count.Int64(); err != nil || n < 1 {
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid partial span count")
+	}
+	value, exists := row["duration_ms"]
+	if !exists || end < start && value != nil {
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid partial summary duration")
+	}
+	if end >= start {
+		number, _ := value.(json.Number)
+		if d, err := number.Float64(); err != nil || math.IsInf(d, 0) || math.IsNaN(d) || d < 0 {
+			return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid partial summary duration")
+		}
+	}
+	return nil
+}
+
 func validateTraceListPreparedRow(p traceListPreparedRow) error {
 	if !readModelTraceID.MatchString(p.TraceID) || p.SourceRevision < 1 || p.Matches && !p.Eligible {
 		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list row identity or match")
@@ -189,6 +311,9 @@ func validateTraceListPreparedRow(p traceListPreparedRow) error {
 	key, err := hex.DecodeString(p.SortKey)
 	if err != nil || len(key) > 2048 || p.Matches && len(key) == 0 {
 		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list sort key")
+	}
+	if p.SummaryState != "" {
+		return validatePartialTraceRow(p, nil)
 	}
 	// A compact exclusion contributes to the window count but has no display
 	// data. Older workers that send a summary still pass every check below.
@@ -217,29 +342,12 @@ func validateTraceListPreparedRow(p traceListPreparedRow) error {
 				return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list metadata field: %s", key)
 			}
 		}
-		preview, ok := row["ioPreview"].(map[string]any)
-		if !ok || preview["version"] != "native-trace-preview-v1" || preview["complete"] != true {
+		if !validTraceRootEvidence(row) {
+			return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list root evidence")
+		}
+		preview, _ := row["ioPreview"].(map[string]any)
+		if !validTracePreview(preview, row["rootObservationId"]) {
 			return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list preview")
-		}
-		for _, key := range []string{"input", "output"} {
-			v, exists := preview[key]
-			if !exists {
-				return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared preview text")
-			}
-			if v != nil {
-				text, ok := v.(string)
-				if !ok || utf8.RuneCountInString(text) > 1024 {
-					return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared preview text")
-				}
-			}
-		}
-		for _, key := range []string{"inputTruncated", "outputTruncated"} {
-			if _, ok := preview[key].(bool); !ok {
-				return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared preview truncation")
-			}
-		}
-		if root, ok := preview["rootObservationId"].(string); !ok || len(root) > 255 {
-			return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared preview root")
 		}
 	} else if len(p.Row) > 0 && string(p.Row) != "{}" && string(p.Row) != "null" {
 		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid ineligible prepared row")
@@ -381,6 +489,9 @@ func (s *oceanBaseStore) traceListPrepare(ctx context.Context, org string, p tra
 			return traceListEnvelope(id, old), nil
 		}
 		if current && old.Expires > now-3600 && old.State != "ready" {
+			if old.State == "failed" && old.Reason != "" {
+				return traceListEnvelope(id, old), nil
+			}
 			return traceListFailure(id, old, 3036, "preparation_expired"), nil
 		}
 		j, err = s.refreshTraceListManifest(ctx, tx, org, id, old, generation, now+traceListPreparedIdleSeconds)
@@ -557,6 +668,7 @@ func (s *oceanBaseStore) traceListWork(ctx context.Context, org, space, projecti
 	job["lease_token"] = token
 	job["maintenance_generation"] = generation
 	job["compact_nonmatch"] = true
+	job["partial_summaries"] = j.Request.PartialSummaries
 	job["candidates"] = rows
 	return map[string]any{"supported": true, "contract": traceListPreparedContract, "job": job}, nil
 }
@@ -684,7 +796,16 @@ func (s *oceanBaseStore) traceListPublish(ctx context.Context, org string, p tra
 				return readModelUnsupported("source_revision_changed"), nil
 			}
 		}
+		// A selective filter can reject all 25 rows in a lease. After
+		// revision and scope checks, ordinary misses with the same encoded
+		// size have identical writes. Partial and unknown rows stay separate.
+		misses := make(map[int][]any)
 		for _, row := range p.Rows {
+			if row.SummaryState != "" {
+				if err := validatePartialTraceRow(row, &j.Request); err != nil {
+					return nil, err
+				}
+			}
 			if state[row.TraceID] {
 				continue
 			}
@@ -707,12 +828,25 @@ func (s *oceanBaseStore) traceListPublish(ctx context.Context, org string, p tra
 				j.FailureCode = 3036
 				break
 			}
-			_, err = tx.ExecContext(ctx, "UPDATE "+s.readModelTable("trace_list_rows")+" SET prepared=TRUE,eligible=?,matches_query=?,sort_key=?,row_json=?,facets_json=?,encoded_bytes=? WHERE org_id=? AND space_id=? AND query_id=? AND trace_id=?", row.Eligible, row.Matches, key, canonical, facets, len(raw), org, p.SpaceID, p.QueryID, row.TraceID)
-			if err != nil {
-				return nil, err
+			if row.Eligible && !row.Matches && row.SummaryState == "" {
+				misses[len(raw)] = append(misses[len(raw)], row.TraceID)
+			} else {
+				_, err = tx.ExecContext(ctx, "UPDATE "+s.readModelTable("trace_list_rows")+" SET prepared=TRUE,eligible=?,matches_query=?,summary_state=?,sort_key=?,row_json=?,facets_json=?,encoded_bytes=? WHERE org_id=? AND space_id=? AND query_id=? AND trace_id=?", row.Eligible, row.Matches, row.SummaryState, key, canonical, facets, len(raw), org, p.SpaceID, p.QueryID, row.TraceID)
+				if err != nil {
+					return nil, err
+				}
 			}
 			j.Prepared++
 			j.Bytes += int64(len(raw))
+		}
+		for size, ids := range misses {
+			args := append([]any{size, org, p.SpaceID, p.QueryID}, ids...)
+			query := "UPDATE " + s.readModelTable("trace_list_rows") +
+				" SET prepared=TRUE,eligible=TRUE,matches_query=FALSE,summary_state='',sort_key=NULL,row_json=NULL,facets_json=NULL,encoded_bytes=?" +
+				" WHERE org_id=? AND space_id=? AND query_id=? AND trace_id IN (" + placeholders(len(ids)) + ")"
+			if _, err = tx.ExecContext(ctx, query, args...); err != nil {
+				return nil, err
+			}
 		}
 		if j.Prepared == j.Total && j.State != "failed" {
 			j.State = "ready"
@@ -758,7 +892,7 @@ func (s *oceanBaseStore) traceListPage(ctx context.Context, org, space, id strin
 		j.Reason = "maintenance_generation_changed"
 		return traceListEnvelope(id, j), nil
 	}
-	if j.Expires <= time.Now().Unix() {
+	if j.Expires <= time.Now().Unix() && (j.State != "failed" || j.Reason == "") {
 		return traceListFailure(id, j, 3036, "preparation_expired"), nil
 	}
 	if j.State != "ready" {
@@ -785,9 +919,9 @@ func (s *oceanBaseStore) traceListPage(ctx context.Context, org, space, id strin
 	table := s.readModelTable("trace_list_rows")
 	scope := "org_id=? AND space_id=? AND query_id=?"
 	args := []any{org, space, id}
-	var total, windowTotal, prepared int
+	var total, windowTotal, prepared, partial, unknown int
 	var facetBytes int64
-	if err = tx.QueryRowContext(ctx, "SELECT COALESCE(SUM(matches_query),0),COALESCE(SUM(eligible),0),COALESCE(SUM(prepared),0),COALESCE(SUM(OCTET_LENGTH(facets_json)),0) FROM "+table+" WHERE "+scope, args...).Scan(&total, &windowTotal, &prepared, &facetBytes); err != nil {
+	if err = tx.QueryRowContext(ctx, "SELECT COALESCE(SUM(matches_query),0),COALESCE(SUM(eligible),0),COALESCE(SUM(prepared),0),COALESCE(SUM(OCTET_LENGTH(facets_json)),0),COALESCE(SUM(summary_state<>''),0),COALESCE(SUM(summary_state='unknown'),0) FROM "+table+" WHERE "+scope, args...).Scan(&total, &windowTotal, &prepared, &facetBytes, &partial, &unknown); err != nil {
 		return nil, err
 	}
 	if prepared != j.Total {
@@ -807,8 +941,8 @@ func (s *oceanBaseStore) traceListPage(ctx context.Context, org, space, id strin
 		value["sourceRevision"] = row["source_revision"]
 		data = append(data, value)
 	}
-	facets, err := traceListPageFacets(ctx, tx, table, args, total, facetBytes)
-	if err == errPreparedFacetLimit {
+	facets, unavailable, err := traceListPageFacets(ctx, tx, table, args, total, facetBytes)
+	if len(unavailable) > 0 && !j.Request.PartialSummaries {
 		return traceListFailure(id, j, 3036, "facet_cardinality_exceeded"), nil
 	}
 	if err != nil {
@@ -833,6 +967,13 @@ func (s *oceanBaseStore) traceListPage(ctx context.Context, org, space, id strin
 	meta["limit"] = limit
 	meta["totalItems"] = total
 	meta["windowTotalItems"] = windowTotal
+	if len(unavailable) > 0 {
+		meta["unavailableFacets"] = unavailable
+	}
+	if partial > 0 {
+		meta["partialItems"] = partial
+		meta["incompleteItems"] = unknown
+	}
 	meta["totalPages"] = (total + limit - 1) / limit
 	meta["environmentSemantics"] = "root-span-resource-v1"
 	meta["userIdentitySemantics"] = "trace-sdk-user-id-v1"
@@ -847,72 +988,81 @@ func (s *oceanBaseStore) traceListPage(ctx context.Context, org, space, id strin
 	return result, nil
 }
 
-var errPreparedFacetLimit = errors.NewInvalidInputf(errors.CodeInvalidInput, "prepared facet cardinality exceeded")
-
 // Count each dimension once per matching Trace. Publication rejects duplicate
 // facet values. The read snapshot fixes both the row count and exact byte sum.
-func traceListPageFacets(ctx context.Context, tx *sql.Tx, table string, args []any, matches int, facetBytes int64) (nativeFacets, error) {
+func traceListPageFacets(ctx context.Context, tx *sql.Tx, table string, args []any, matches int, facetBytes int64) (nativeFacets, []string, error) {
+	var unavailable []string
 	facets := nativeFacets{"env": {}, "scene": {}, "username": {}, "tags": {}}
 	if matches <= 1024 && facetBytes <= 512<<10 {
 		// A single cursor over compact metadata avoids four JSON_TABLE scans.
 		// Keep larger jobs inside SQL to cap the database-to-service transfer.
 		rows, err := tx.QueryContext(ctx, "SELECT facets_json FROM "+table+" WHERE org_id=? AND space_id=? AND query_id=? AND matches_query=TRUE", args...)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		defer rows.Close()
 		counts := map[string]map[string]int{"env": {}, "scene": {}, "username": {}, "tags": {}}
 		for rows.Next() {
 			var raw sql.RawBytes
 			if err := rows.Scan(&raw); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			var fields map[string][]string
 			if err := json.Unmarshal(raw, &fields); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			for key, values := range fields {
 				valuesByKey, ok := counts[key]
 				if !ok {
-					return nil, errors.NewInternalf(errors.CodeInternal, "invalid prepared facet")
+					return nil, nil, errors.NewInternalf(errors.CodeInternal, "invalid prepared facet")
+				}
+				// Stop retaining values for this dimension at its limit.
+				// Keep counting the other dimensions in the same snapshot.
+				if valuesByKey == nil {
+					continue
 				}
 				for _, value := range values {
 					valuesByKey[value]++
 					if len(valuesByKey) >= 500 {
-						return nil, errPreparedFacetLimit
+						counts[key] = nil
+						unavailable = append(unavailable, key)
+						break
 					}
 				}
 			}
 		}
 		if err := rows.Err(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		for key, byValue := range counts {
 			for _, value := range slices.Sorted(maps.Keys(byValue)) {
 				facets[key] = append(facets[key], nativeFacetValue{Value: value, Count: byValue[value]})
 			}
 		}
-		return facets, nil
+		slices.Sort(unavailable)
+		return facets, unavailable, nil
 	}
 	for _, key := range []string{"env", "scene", "username", "tags"} {
 		query := "SELECT j.value,COUNT(*) AS count FROM " + table + " r,JSON_TABLE(r.facets_json, '$." + key + "[*]' COLUMNS (value VARCHAR(1024) PATH '$')) j WHERE r.org_id=? AND r.space_id=? AND r.query_id=? AND r.matches_query=TRUE GROUP BY BINARY j.value,j.value ORDER BY BINARY j.value LIMIT 500"
 		values, err := scanReadModelRows(ctx, tx, query, args...)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if len(values) >= 500 {
-			return nil, errPreparedFacetLimit
+			unavailable = append(unavailable, key)
+			continue
 		}
 		for _, v := range values {
 			count, err := asInt64(v["count"])
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			facets[key] = append(facets[key], nativeFacetValue{Value: v["value"], Count: int(count)})
 		}
 	}
 
-	return facets, nil
+	slices.Sort(unavailable)
+	return facets, unavailable, nil
 }
 
 func (h *handler) traceListPreparedAction(r *http.Request, ctx context.Context, org, action string) (any, error) {
@@ -925,6 +1075,7 @@ func (h *handler) traceListPreparedAction(r *http.Request, ctx context.Context, 
 			if err := decodeReadModelJSON(r, &p); err != nil {
 				return nil, err
 			}
+			p.PartialSummaries = r.Header.Get("X-AIVision-Partial-Summaries") == "1"
 			page, limit := r.Header.Get("X-AIVision-Prepared-Page"), r.Header.Get("X-AIVision-Prepared-Limit")
 			if page != "" || limit != "" {
 				var err error
@@ -1093,8 +1244,9 @@ func (s *oceanBaseStore) traceListReuseProjections(ctx context.Context, tx *sql.
 		maxBytes = 2 << 20
 		keyword, keywordArgs = "", nil
 	}
-	sizeSQL := "OCTET_LENGTH(" + column + ")+OCTET_LENGTH(p.preview_json)+OCTET_LENGTH(p.agent_uuid)+OCTET_LENGTH(p.space_id)+100"
-	columns := "p.agent_uuid,p.space_id," + column + ",p.preview_json"
+	rootSize, rootColumns := rootEvidenceSQL(!full)
+	sizeSQL := "OCTET_LENGTH(" + column + ")+OCTET_LENGTH(p.preview_json)+OCTET_LENGTH(p.agent_uuid)+OCTET_LENGTH(p.space_id)+100" + rootSize
+	columns := "p.agent_uuid,p.space_id," + column + ",p.preview_json" + rootColumns
 	from := " FROM " + s.readModelTable("trace_projections") + " p JOIN " + s.readModelTable("trace_sources") + " s ON s.org_id=p.org_id AND s.space_id=p.space_id AND s.trace_id=p.trace_id"
 	where := " WHERE p.org_id=? AND p.space_id=? AND p.projection_context=? AND p.semantics_version=1 AND s.source_revision=p.source_revision AND s.dirty=FALSE AND s.scope_valid=TRUE"
 	scope := []any{org, p.SpaceID, p.ProjectionContext}
@@ -1185,6 +1337,10 @@ func (s *oceanBaseStore) traceListReuseProjections(ctx context.Context, tx *sql.
 		var id, agent, space, document, preview, keys string
 		var matched bool
 		dest := []any{&id, &agent, &space, &document, &preview}
+		var rootEvidence any
+		if !full {
+			dest = append(dest, &rootEvidence)
+		}
 		var topicMask int64
 		var topicJSON string
 		if topics {
@@ -1201,7 +1357,7 @@ func (s *oceanBaseStore) traceListReuseProjections(ctx context.Context, tx *sql.
 			return err
 		}
 		item := byID[id]
-		row, err := tracePageJSON(document)
+		row, err := projectionPageRow(document, rootEvidence)
 		if err != nil || item == nil || row["trace_id"] != id {
 			continue
 		}
@@ -1302,7 +1458,13 @@ func (s *oceanBaseStore) refreshTraceListManifest(ctx context.Context, tx *sql.T
 		j.Total = count
 	} else {
 		if !generationChanged {
-			query := "DELETE r FROM " + s.readModelTable("trace_list_rows") + " r LEFT JOIN " + s.readModelTable("trace_sources") + " s ON s.org_id=r.org_id AND s.space_id=r.space_id AND s.trace_id=r.trace_id WHERE r.org_id=? AND r.space_id=? AND r.query_id=? AND (s.trace_id IS NULL OR s.source_revision<>r.source_revision OR NOT (" + where + "))"
+			// Re-evaluate only degraded proofs on expiry. An unchanged source
+			// can have a newly available projection or a recovered worker budget.
+			retryPartial := ""
+			if j.Request.PartialSummaries && j.Expires <= time.Now().Unix() {
+				retryPartial = "r.summary_state<>'' OR "
+			}
+			query := "DELETE r FROM " + s.readModelTable("trace_list_rows") + " r LEFT JOIN " + s.readModelTable("trace_sources") + " s ON s.org_id=r.org_id AND s.space_id=r.space_id AND s.trace_id=r.trace_id WHERE r.org_id=? AND r.space_id=? AND r.query_id=? AND (" + retryPartial + "s.trace_id IS NULL OR s.source_revision<>r.source_revision OR NOT (" + where + "))"
 			values := append([]any{org, j.Request.SpaceID, id}, args...)
 			if _, err := tx.ExecContext(ctx, query, values...); err != nil {
 				return j, err

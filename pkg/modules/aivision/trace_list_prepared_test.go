@@ -439,7 +439,7 @@ func TestPreparedReuseRequiresConsistentProjectionScope(t *testing.T) {
 		{"agent", "space ", "agent", "space ", false},
 	}
 	sizes := sqlmock.NewRows([]string{"trace_id", "size"})
-	data := sqlmock.NewRows([]string{"trace_id", "agent_uuid", "space_id", "summary", "preview", "mask", "sources"})
+	data := sqlmock.NewRows([]string{"trace_id", "agent_uuid", "space_id", "summary", "preview", "root_evidence", "mask", "sources"})
 	var candidates []map[string]any
 	const sources = `[{"topic":"mcp","spanId":"ab","spanStartNs":"1","sourceRevision":"7"},{"topic":"pdf","direction":"output","spanId":"cd","spanStartNs":"2","sourceRevision":"7"}]`
 	for i, tc := range cases {
@@ -454,7 +454,7 @@ func TestPreparedReuseRequiresConsistentProjectionScope(t *testing.T) {
 		doc, err := json.Marshal(row)
 		require.NoError(t, err)
 		sizes.AddRow(id, 512)
-		data.AddRow(id, tc.agent, tc.space, string(doc), "{}", 1<<1|1<<7|1<<21, sources)
+		data.AddRow(id, tc.agent, tc.space, string(doc), "{}", nil, 1<<1|1<<7|1<<21, sources)
 		candidates = append(candidates, map[string]any{"trace_id": id, "source_revision": int64(7)})
 	}
 	mock.ExpectBegin()
@@ -464,7 +464,7 @@ func TestPreparedReuseRequiresConsistentProjectionScope(t *testing.T) {
 	mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WithArgs("test_trace_projections", ingest.TraceProjectionTopicsSourcesColumn).
 		WillReturnRows(sqlmock.NewRows([]string{"kind", "extra", "expression"}).AddRow("longtext", "STORED GENERATED", ingest.TraceProjectionTopicsSourcesExpression))
 	mock.ExpectQuery(`SELECT p.trace_id,OCTET_LENGTH.*OCTET_LENGTH\(p.agent_uuid\).*OCTET_LENGTH\(p.space_id\).*p.topics_mask_v1>=0`).WillReturnRows(sizes)
-	mock.ExpectQuery(`SELECT p.trace_id,p.agent_uuid,p.space_id,p.metadata_json_v1,p.preview_json,p.topics_mask_v1,p.topics_sources_v1 FROM`).WillReturnRows(data)
+	mock.ExpectQuery(`SELECT p.trace_id,p.agent_uuid,p.space_id,p.metadata_json_v1,p.preview_json,p.root_evidence_json_v1,p.topics_mask_v1,p.topics_sources_v1 FROM`).WillReturnRows(data)
 	mock.ExpectRollback()
 	tx, err := store.beginReadModel(context.Background(), false)
 	require.NoError(t, err)
@@ -492,12 +492,13 @@ func TestPreparedMetadataFilterReusesProjectionWithoutCompleteContent(t *testing
 	require.NoError(t, json.Unmarshal([]byte(`{"filters":[{"field":"input_tokens","op":">=","value":1}]}`), &p.QuerySpec))
 	mock.ExpectBegin()
 	expectProjectionSummaryCapability(mock)
-	mock.ExpectQuery(`SELECT p.trace_id,OCTET_LENGTH\(p.metadata_json_v1\)`).
+	mock.ExpectQuery(`SELECT p.trace_id,OCTET_LENGTH\(p.metadata_json_v1\).*OCTET_LENGTH\(p.root_evidence_json_v1\)`).
 		WillReturnRows(sqlmock.NewRows([]string{"trace_id", "size"}).AddRow("abc", 512))
-	mock.ExpectQuery(`SELECT p.trace_id,p.agent_uuid,p.space_id,p.metadata_json_v1,p.preview_json`).
-		WillReturnRows(sqlmock.NewRows([]string{"trace_id", "agent_uuid", "space_id", "row", "preview"}).AddRow("abc", "agent", "space",
-			`{`+preparedProjectionScope+`"trace_id":"abc","input_tokens":7,"_contentComplete":false}`,
-			`{"version":"native-trace-preview-v1","complete":true,"input":"preview","output":null,"inputTruncated":true,"outputTruncated":false,"rootObservationId":"root"}`))
+	mock.ExpectQuery(`SELECT p.trace_id,p.agent_uuid,p.space_id,p.metadata_json_v1,p.preview_json,p.root_evidence_json_v1`).
+		WillReturnRows(sqlmock.NewRows([]string{"trace_id", "agent_uuid", "space_id", "row", "preview", "root_evidence"}).AddRow("abc", "agent", "space",
+			`{`+preparedProjectionScope+`"trace_id":"abc","input_tokens":7,"status_code":0,"_contentComplete":false}`,
+			`{"version":"native-trace-preview-v1","complete":true,"input":"preview","output":null,"inputTruncated":true,"outputTruncated":false,"rootObservationId":"root"}`,
+			`{"root_status":"unset","root_end_time_unix_nano":null,"root_error_marked":false}`))
 	mock.ExpectRollback()
 	tx, err := s.beginReadModel(context.Background(), false)
 	require.NoError(t, err)
@@ -508,6 +509,10 @@ func TestPreparedMetadataFilterReusesProjectionWithoutCompleteContent(t *testing
 	require.Equal(t, "7", row["input_tokens"].(json.Number).String())
 	require.Equal(t, int64(1), row["sourceRevision"])
 	require.NotContains(t, row, "attributes.gen_ai.input.messages")
+	require.Equal(t, "unset", row["root_status"])
+	require.Contains(t, row, "root_end_time_unix_nano")
+	require.Nil(t, row["root_end_time_unix_nano"])
+	require.Equal(t, false, row["root_error_marked"])
 	require.NoError(t, tx.Rollback())
 	require.NoError(t, mock.ExpectationsWereMet())
 }
@@ -557,16 +562,16 @@ func TestPreparedWorkBatchReturnsOnlyProvenKeywordResults(t *testing.T) {
 	mock.ExpectQuery(`SELECT p.trace_id,OCTET_LENGTH\(p.metadata_json_v1\).*OCTET_LENGTH\(p.row_keys_json_v1\).*` + proof).WithArgs(preflight...).WillReturnRows(sizes)
 	keys := `["attributes.gen_ai.input.messages","attributes.gen_ai.output.messages"]`
 	flagged := strings.TrimSuffix(keys, "]") + `,"_contentComplete"]`
-	data := sqlmock.NewRows([]string{"trace_id", "agent_uuid", "space_id", "summary", "preview", "keys", "matched"}).
-		AddRow("2", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"2","_contentComplete":true}`, `{}`, flagged, 0).
-		AddRow("1", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"1","_contentComplete":null}`, `{}`, keys, 1).
-		AddRow("3", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"3","_contentComplete":false}`, `{}`, flagged, 0).
-		AddRow("4", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"4","_contentComplete":null}`, `{}`, flagged, 1).
-		AddRow("5", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"5","_contentComplete":"true"}`, `{}`, flagged, 1).
-		AddRow("6", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"6"}`, `{}`, `["attributes.gen_ai.input.messages"]`, 1).
-		AddRow("7", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"other"}`, `{}`, keys, 1).
-		AddRow("8", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"8","name":"`+strings.Repeat("<", 12000)+`"}`, `{}`, keys, 1)
-	mock.ExpectQuery(`SELECT p.trace_id,p.agent_uuid,p.space_id,p.metadata_json_v1,p.preview_json,p.row_keys_json_v1,.*LOCATE\(BINARY \?,BINARY p.output_text\)>0 AND LOCATE\(BINARY \?,BINARY p.input_text\)>0.*` + proof).
+	data := sqlmock.NewRows([]string{"trace_id", "agent_uuid", "space_id", "summary", "preview", "root_evidence", "keys", "matched"}).
+		AddRow("2", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"2","_contentComplete":true}`, `{}`, nil, flagged, 0).
+		AddRow("1", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"1","_contentComplete":null}`, `{}`, nil, keys, 1).
+		AddRow("3", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"3","_contentComplete":false}`, `{}`, nil, flagged, 0).
+		AddRow("4", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"4","_contentComplete":null}`, `{}`, nil, flagged, 1).
+		AddRow("5", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"5","_contentComplete":"true"}`, `{}`, nil, flagged, 1).
+		AddRow("6", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"6"}`, `{}`, nil, `["attributes.gen_ai.input.messages"]`, 1).
+		AddRow("7", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"other"}`, `{}`, nil, keys, 1).
+		AddRow("8", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"8","name":"`+strings.Repeat("<", 12000)+`"}`, `{}`, nil, keys, 1)
+	mock.ExpectQuery(`SELECT p.trace_id,p.agent_uuid,p.space_id,p.metadata_json_v1,p.preview_json,p.root_evidence_json_v1,p.row_keys_json_v1,.*LOCATE\(BINARY \?,BINARY p.output_text\)>0 AND LOCATE\(BINARY \?,BINARY p.input_text\)>0.*` + proof).
 		WithArgs(fetch...).WillReturnRows(data)
 	mock.ExpectCommit()
 	got, err := s.traceListWork(context.Background(), "org", "space", p.ProjectionContext, "worker", 25)
@@ -704,11 +709,11 @@ func TestPreparedProjectionBudgetChecksStoredAndEscapedBytes(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"trace_id", "size"}).AddRow("b", 300).AddRow("c", 220).AddRow("a", 280))
 	// Reserve a then c, even when the database returns b first. After JSON
 	// escaping a is over budget, but c can still use its verified projection.
-	mock.ExpectQuery(`SELECT p.trace_id,p.agent_uuid,p.space_id,p.metadata_json_v1,p.preview_json FROM`).
+	mock.ExpectQuery(`SELECT p.trace_id,p.agent_uuid,p.space_id,p.metadata_json_v1,p.preview_json,p.root_evidence_json_v1 FROM`).
 		WithArgs("org", "space", p.ProjectionContext, "owner", "product", int64(100000000), int64(200000000), "a", int64(1), "c", int64(3)).
-		WillReturnRows(sqlmock.NewRows([]string{"trace_id", "agent_uuid", "space_id", "summary", "preview"}).
-			AddRow("a", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"a","name":"`+strings.Repeat("<", 50)+`"}`, `{}`).
-			AddRow("c", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"c"}`, `{}`))
+		WillReturnRows(sqlmock.NewRows([]string{"trace_id", "agent_uuid", "space_id", "summary", "preview", "root_evidence"}).
+			AddRow("a", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"a","name":"`+strings.Repeat("<", 50)+`"}`, `{}`, nil).
+			AddRow("c", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"c"}`, `{}`, nil))
 	mock.ExpectRollback()
 	tx, err := s.beginReadModel(context.Background(), false)
 	require.NoError(t, err)
@@ -763,10 +768,10 @@ func TestPreparedModelFilterWithoutGeneratedColumnReusesSingleSpan(t *testing.T)
 		WillReturnRows(sqlmock.NewRows([]string{"kind", "extra", "expression"}))
 	mock.ExpectQuery(`SELECT p.trace_id,OCTET_LENGTH\(p.metadata_json_v1\).*p.node_count=1`).
 		WillReturnRows(sqlmock.NewRows([]string{"trace_id", "size"}).AddRow("a", 512))
-	mock.ExpectQuery(`SELECT p.trace_id,p.agent_uuid,p.space_id,p.metadata_json_v1,p.preview_json FROM.*p.node_count=1`).
+	mock.ExpectQuery(`SELECT p.trace_id,p.agent_uuid,p.space_id,p.metadata_json_v1,p.preview_json,p.root_evidence_json_v1 FROM.*p.node_count=1`).
 		WithArgs("org", "space", p.ProjectionContext, "owner", "product", int64(100000000), int64(200000000), "a", int64(1)).
-		WillReturnRows(sqlmock.NewRows([]string{"trace_id", "agent_uuid", "space_id", "summary", "preview"}).
-			AddRow("a", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"a","span_count":1,"attributes.gen_ai.request.model":"model"}`, `{}`))
+		WillReturnRows(sqlmock.NewRows([]string{"trace_id", "agent_uuid", "space_id", "summary", "preview", "root_evidence"}).
+			AddRow("a", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"a","span_count":1,"attributes.gen_ai.request.model":"model"}`, `{}`, nil))
 	mock.ExpectRollback()
 	tx, err := s.beginReadModel(context.Background(), false)
 	require.NoError(t, err)
@@ -795,12 +800,12 @@ func TestPreparedModelEqualityReusesCompleteSetsWithinTheManifest(t *testing.T) 
 		WillReturnRows(sqlmock.NewRows([]string{"kind", "extra", "expression"}).AddRow("longtext", "STORED GENERATED", ingest.TraceProjectionModelsExpression))
 	mock.ExpectQuery(`SELECT p.trace_id,.*OCTET_LENGTH\(p.observation_models_v1\).*s.source_revision=p.source_revision AND s.dirty=FALSE.*s.min_timestamp>=.*s.max_timestamp<.*p.node_count=1 OR p.observation_models_v1 IS NOT NULL`).
 		WillReturnRows(sqlmock.NewRows([]string{"trace_id", "size"}).AddRow("a", 512).AddRow("b", 512).AddRow("c", 512).AddRow("d", 512))
-	mock.ExpectQuery(`SELECT p.trace_id,p.agent_uuid,p.space_id,p.metadata_json_v1,p.preview_json,p.observation_models_v1 FROM`).
-		WillReturnRows(sqlmock.NewRows([]string{"trace_id", "agent_uuid", "space_id", "summary", "preview", "models"}).
-			AddRow("a", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"a","span_count":2}`, `{}`, `["root","child"]`).
-			AddRow("b", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"b","span_count":2}`, `{}`, `[]`).
-			AddRow("c", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"c","span_count":2}`, `{}`, `[null]`).
-			AddRow("d", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"d","span_count":1}`, `{}`, nil))
+	mock.ExpectQuery(`SELECT p.trace_id,p.agent_uuid,p.space_id,p.metadata_json_v1,p.preview_json,p.root_evidence_json_v1,p.observation_models_v1 FROM`).
+		WillReturnRows(sqlmock.NewRows([]string{"trace_id", "agent_uuid", "space_id", "summary", "preview", "root_evidence", "models"}).
+			AddRow("a", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"a","span_count":2}`, `{}`, nil, `["root","child"]`).
+			AddRow("b", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"b","span_count":2}`, `{}`, nil, `[]`).
+			AddRow("c", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"c","span_count":2}`, `{}`, nil, `[null]`).
+			AddRow("d", "agent", "space", `{`+preparedProjectionScope+`"trace_id":"d","span_count":1}`, `{}`, nil, nil))
 	mock.ExpectRollback()
 	tx, err := s.beginReadModel(context.Background(), false)
 	require.NoError(t, err)
@@ -832,17 +837,20 @@ func TestPreparedUnmatchedPublishesOnlyValidatedEligibilityAndRevision(t *testin
 	_, err = s.traceListPublish(context.Background(), "org", p)
 	require.ErrorContains(t, err, "invalid prepared list metadata field")
 	p.Rows[0] = row
+	// A compact miss of equal width shares the same write. An already
+	// prepared retry must not be charged again or overwritten.
+	p.Rows = append(p.Rows, traceListPreparedRow{TraceID: "def", SourceRevision: 1, Eligible: true}, traceListPreparedRow{TraceID: "f00", SourceRevision: 1, Eligible: true})
 	// The validated summary would overflow the cache. The stored envelope
-	// fits exactly and contributes to the window count without any page data.
+	// for each new miss fits exactly and contributes to the window count without any page data.
 	size := len(`{"trace_id":"abc","source_revision":1,"eligible":true,"matches":false}`)
 	mock.ExpectBegin()
 	expectProjectionMaintenance(mock, true, true)
 	mock.ExpectQuery("SELECT request_json,state,reason").
-		WillReturnRows(preparedJobRows(validPreparedRequest(), "preparing", 3, 1, traceListPreparedCacheLimit-int64(size), time.Now().Unix()+900))
+		WillReturnRows(preparedJobRows(validPreparedRequest(), "preparing", 4, 1, traceListPreparedCacheLimit-2*int64(size), time.Now().Unix()+900))
 	mock.ExpectQuery("SELECT r.trace_id,r.source_revision,r.prepared,s.source_revision").
-		WillReturnRows(sqlmock.NewRows([]string{"trace_id", "revision", "prepared", "current"}).AddRow("abc", 1, false, 1))
-	mock.ExpectExec("UPDATE .*trace_list_rows.*SET prepared=TRUE").WithArgs(true, false, nil, nil, nil, size, "org", "space", id, "abc").WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("UPDATE .*trace_list_jobs.*SET state").WithArgs("preparing", "", 0, 2, int64(traceListPreparedCacheLimit), sqlmock.AnyArg(), sqlmock.AnyArg(), "org", "space", id).
+		WillReturnRows(sqlmock.NewRows([]string{"trace_id", "revision", "prepared", "current"}).AddRow("abc", 1, false, 1).AddRow("def", 1, false, 1).AddRow("f00", 1, true, 1))
+	mock.ExpectExec("UPDATE .*trace_list_rows.*SET prepared=TRUE.*trace_id IN").WithArgs(size, "org", "space", id, "abc", "def").WillReturnResult(sqlmock.NewResult(0, 2))
+	mock.ExpectExec("UPDATE .*trace_list_jobs.*SET state").WithArgs("preparing", "", 0, 3, int64(traceListPreparedCacheLimit), sqlmock.AnyArg(), sqlmock.AnyArg(), "org", "space", id).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
 	got, err := s.traceListPublish(context.Background(), "org", p)

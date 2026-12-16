@@ -116,6 +116,7 @@ func TestTraceOutlineRequiresBothPreviewLimits(t *testing.T) {
 		{"exact aggregate byte limit", []int64{maxTracePreviewSourceBytes - 1, 1}, true},
 		{"aggregate one byte over", []int64{maxTracePreviewSourceBytes, 1}, false},
 		{"too many rows", make([]int64, maxTracePreviewSpans+1), false},
+		{"one oversized span", []int64{sourcePageSpanByteLimit, sourcePageSpanByteLimit + 1}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			values := make([][]any, len(tc.sizes))
@@ -129,8 +130,13 @@ func TestTraceOutlineRequiresBothPreviewLimits(t *testing.T) {
 			result, err := store.getTraceDetail(context.Background(), "org", "trace", nativeListParams{From: 1, To: 2, SpaceID: "space", TraceOutline: true})
 			require.NoError(t, err)
 			require.Equal(t, tc.available, result.FullPreviewAvailable)
-			for _, span := range result.Spans {
+			for i, span := range result.Spans {
 				require.NotContains(t, span, "preview_source_bytes")
+				if tc.sizes[i] > sourcePageSpanByteLimit {
+					require.Equal(t, "span_payload_limit", span["contentUnavailableReason"])
+				} else {
+					require.NotContains(t, span, "contentUnavailableReason")
+				}
 			}
 		})
 	}

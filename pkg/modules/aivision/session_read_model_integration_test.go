@@ -95,7 +95,23 @@ func TestOceanBaseCanonicalSessionReadModel(t *testing.T) {
 		endNS := startNS + int64(time.Second)
 		fullInput := strings.Repeat("canonical root input ", 5000) + fmt.Sprintf("CANONICAL_COMPLETE_SENTINEL_%d", i)
 		aliasIO := "SDK_FULL_IO_SENTINEL_" + strings.Repeat("duplicated SDK IO ", 5000)
-		row, _ := json.Marshal(map[string]any{"trace_id": trace, "session_id": sid, "start_time_unix_nano": fmt.Sprint(startNS), "end_time_unix_nano": fmt.Sprint(endNS), "usage": map[string]any{"total": tokens}, "coverage": map[string]any{"billableCalls": billable}, "attributes.gen_ai.input.messages": fullInput, "attributes.gen_ai.output.messages": "answer", "attributes.langfuse.trace.input": aliasIO, "attributes.langfuse.trace.output": aliasIO, "observation.input": map[string]any{"messages": []any{aliasIO}}, "observation.output": aliasIO, "attributes.eino.input": aliasIO})
+		summary := map[string]any{"trace_id": trace, "session_id": sid, "start_time_unix_nano": fmt.Sprint(startNS), "end_time_unix_nano": fmt.Sprint(endNS), "usage": map[string]any{"total": tokens}, "coverage": map[string]any{"billableCalls": billable}, "attributes.gen_ai.input.messages": fullInput, "attributes.gen_ai.output.messages": "answer", "attributes.langfuse.trace.input": aliasIO, "attributes.langfuse.trace.output": aliasIO, "observation.input": map[string]any{"messages": []any{aliasIO}}, "observation.output": aliasIO, "attributes.eino.input": aliasIO}
+		preview := validProjection().Preview
+		if i == 5 {
+			// A completed UNSET root and the child carrying its final answer
+			// are distinct facts, even when the page omits full content.
+			summary["status_code"], summary["root_status"], summary["root_error_marked"] = status, "unset", false
+			summary["root_end_time_unix_nano"] = fmt.Sprint(endNS - 1)
+			summary["rootObservationId"] = "000000000000000b"
+			preview = json.RawMessage(`{
+                "version":"native-trace-preview-v2","complete":true,"rootObservationId":"000000000000000b",
+                "input":null,"inputTruncated":false,"inputSource":null,
+                "output":"answer","outputTruncated":false,
+                "outputSource":{"spanId":"000000000000000c","rule":"primary_agent_output_final_assistant"}
+            }`)
+		}
+		row, err := json.Marshal(summary)
+		require.NoError(t, err)
 		env := "prod"
 		duration := 1000.0
 		physical := "subject"
@@ -104,7 +120,7 @@ func TestOceanBaseCanonicalSessionReadModel(t *testing.T) {
 			_, e := db.Exec("UPDATE "+store.readModelTable("trace_sources")+" SET user_id=? WHERE org_id=? AND space_id='scope' AND trace_id=?", physical, org, trace)
 			require.NoError(t, e)
 		}
-		projection := traceProjection{MaintenanceGeneration: integrationProjectionGeneration(t, db, prefix), ProjectionContext: contextHash, SpaceID: "scope", TraceID: trace, SourceRevision: 1, SemanticsVersion: 1, AgentUUID: "agent", AgentProduct: "Codex", UserID: physical, Period: startNS / 1000000, Duration: &duration, Status: status, NodeCount: 2, Environment: &env, Username: &user, SessionID: sid, Tags: []string{tag}, SceneValues: []string{}, InputText: fmt.Sprintf("needle %%_中文 turn-%d ", i) + strings.ToLower(fullInput), OutputText: "answer", Row: row, Preview: validProjection().Preview}
+		projection := traceProjection{MaintenanceGeneration: integrationProjectionGeneration(t, db, prefix), ProjectionContext: contextHash, SpaceID: "scope", TraceID: trace, SourceRevision: 1, SemanticsVersion: 1, AgentUUID: "agent", AgentProduct: "Codex", UserID: physical, Period: startNS / 1000000, Duration: &duration, Status: status, NodeCount: 2, Environment: &env, Username: &user, SessionID: sid, Tags: []string{tag}, SceneValues: []string{}, InputText: fmt.Sprintf("needle %%_中文 turn-%d ", i) + strings.ToLower(fullInput), OutputText: "answer", Row: row, Preview: preview}
 		result, e := store.publishTraceProjection(ctx, org, projection)
 		require.NoError(t, e)
 		require.Equal(t, true, result.(map[string]any)["published"])
@@ -225,6 +241,33 @@ func TestOceanBaseCanonicalSessionReadModel(t *testing.T) {
 	require.NoError(t, e)
 	require.Equal(t, true, canonicalPage.(map[string]any)["supported"])
 	require.Len(t, canonicalPage.(map[string]any)["data"], 6)
+
+	checkRoots := func(rows []map[string]any) {
+		t.Helper()
+		found := false
+		for _, row := range rows {
+			if row["trace_id"] != fmt.Sprintf("%032x", 5) {
+				require.NotContains(t, row, "root_status", "legacy rows must not gain synthetic evidence")
+				continue
+			}
+			found = true
+			require.Equal(t, "unset", row["root_status"])
+			require.Equal(t, fmt.Sprint(start.Add(6*time.Second).UnixNano()-1), row["root_end_time_unix_nano"])
+			require.Equal(t, false, row["root_error_marked"])
+			require.Nil(t, row["attributes.gen_ai.output.messages"])
+			preview := row["ioPreview"].(map[string]any)
+			require.Equal(t, "answer", preview["output"])
+			require.Equal(t, "000000000000000c", preview["outputSource"].(map[string]any)["spanId"])
+		}
+		require.True(t, found)
+	}
+	checkRoots(canonicalPage.(map[string]any)["data"].([]map[string]any))
+	var sessionRows []map[string]any
+	for _, group := range result["data"].([]map[string]any) {
+		sessionRows = append(sessionRows, group["traces"].([]map[string]any)...)
+	}
+	checkRoots(sessionRows)
+
 	// Selected previews exceed the page budget together while each remains
 	// below the engine's default 16 MiB packet limit. Both complete Sessions
 	// and the canonical page select these four in-scope Trace rows.

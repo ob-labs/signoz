@@ -35,7 +35,7 @@ func TestSourcePageIsRegisteredBehindMainAPIAuthorization(t *testing.T) {
 }
 
 func TestSessionRecoveryIsRegisteredBehindMainAPIAuthorization(t *testing.T) {
-	for _, action := range []string{"sessions/recovery", "list-page", "list-work"} {
+	for _, action := range []string{"sessions/recovery", "list-page", "list-work", "list-metadata"} {
 		t.Run(action, func(t *testing.T) {
 			p := &provider{aivisionHandler: &sourcePageRouteHandler{}, authzMiddleware: &middleware.AuthZ{}}
 			router := mux.NewRouter()

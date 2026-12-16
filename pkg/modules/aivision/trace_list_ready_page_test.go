@@ -34,7 +34,7 @@ func TestPreparedRequestReadsCurrentPageWithoutWriteAdmission(t *testing.T) {
 	mock.ExpectQuery("SELECT COUNT.*trace_sources").WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(4))
 	mock.ExpectQuery("SELECT COUNT.*trace_list_rows").WillReturnRows(sqlmock.NewRows([]string{"changed"}).AddRow(0))
 	mock.ExpectQuery("SELECT complete FROM .*trace_projection_coverage").WithArgs("org", "space").WillReturnRows(sqlmock.NewRows([]string{"complete"}).AddRow(true))
-	mock.ExpectQuery("SELECT COALESCE.*SUM.*matches_query").WithArgs("org", "space", id).WillReturnRows(sqlmock.NewRows([]string{"total", "eligible", "prepared", "bytes"}).AddRow(3, 4, 4, 100))
+	mock.ExpectQuery("SELECT COALESCE.*SUM.*matches_query").WithArgs("org", "space", id).WillReturnRows(sqlmock.NewRows([]string{"total", "eligible", "prepared", "bytes", "partial", "unknown"}).AddRow(3, 4, 4, 100, 0, 0))
 	mock.ExpectQuery("SELECT row_json,source_revision.*LIMIT .* OFFSET").WithArgs("org", "space", id, 2, 2).WillReturnRows(sqlmock.NewRows([]string{"row_json", "source_revision"}).AddRow(string(validPreparedRow().Row), 1))
 	mock.ExpectQuery("SELECT facets_json FROM .*trace_list_rows.*matches_query=TRUE").WithArgs("org", "space", id).WillReturnRows(sqlmock.NewRows([]string{"facets_json"}).AddRow(`{"env":["dev"],"tags":["z","a"]}`).AddRow(`{"env":["Dev"],"tags":["a"]}`).AddRow(`{"env":["dev"],"scene":["scene"]}`))
 	mock.ExpectCommit()
@@ -129,12 +129,15 @@ func TestPreparedFacetAggregationHonorsBothBounds(t *testing.T) {
 				tags[i] = strconv.Itoa(i)
 			}
 			if tc.stream {
-				raw, err := json.Marshal(map[string][]string{"tags": tags})
+				raw, err := json.Marshal(map[string][]string{"tags": tags, "env": {"prod"}})
 				require.NoError(t, err)
 				mock.ExpectQuery("SELECT facets_json FROM prepared").WillReturnRows(sqlmock.NewRows([]string{"facets_json"}).AddRow(raw))
 			} else {
 				for _, key := range []string{"env", "scene", "username", "tags"} {
 					rows := sqlmock.NewRows([]string{"value", "count"})
+					if key == "env" {
+						rows.AddRow("prod", int64(1))
+					}
 					if key == "tags" {
 						slices.Sort(tags)
 						for _, value := range tags {
@@ -145,13 +148,15 @@ func TestPreparedFacetAggregationHonorsBothBounds(t *testing.T) {
 				}
 			}
 			mock.ExpectRollback()
-			result, err := traceListPageFacets(context.Background(), tx, "prepared", []any{"org", "space", "id"}, tc.matches, tc.bytes)
+			result, unavailable, err := traceListPageFacets(context.Background(), tx, "prepared", []any{"org", "space", "id"}, tc.matches, tc.bytes)
 			require.NoError(t, tx.Rollback())
+			require.NoError(t, err)
+			require.Equal(t, []nativeFacetValue{{Value: "prod", Count: 1}}, result["env"])
 			if tc.values == 500 {
-				require.ErrorIs(t, err, errPreparedFacetLimit)
-				require.Nil(t, result)
+				require.Equal(t, []string{"tags"}, unavailable)
+				require.Empty(t, result["tags"])
 			} else {
-				require.NoError(t, err)
+				require.Empty(t, unavailable)
 				require.Len(t, result["tags"], 499)
 				require.Equal(t, nativeFacetValue{Value: "10", Count: 1}, result["tags"][2])
 			}

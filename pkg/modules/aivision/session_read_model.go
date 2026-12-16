@@ -327,7 +327,8 @@ func sessionPageBatchRows(ctx context.Context, tx *sql.Tx, table, scope string, 
 	where := scope + " AND (" + strings.Join(clauses, " OR ") + ")"
 	args := append(append([]any{}, scopeArgs...), idArgs...)
 	prunedRow := readModelStoredRowJSONSQL(!includeContent)
-	preflight, err := scanReadModelRows(ctx, tx, "SELECT p.session_id,COUNT(*) AS trace_count,COALESCE(SUM(OCTET_LENGTH("+prunedRow+")+OCTET_LENGTH(p.preview_json)+100),0) AS selected_bytes FROM "+table+" p WHERE "+where+" GROUP BY BINARY p.session_id,p.session_id", args...)
+	rootSize, rootColumns := rootEvidenceSQL(!includeContent)
+	preflight, err := scanReadModelRows(ctx, tx, "SELECT p.session_id,COUNT(*) AS trace_count,COALESCE(SUM(OCTET_LENGTH("+prunedRow+")+OCTET_LENGTH(p.preview_json)+100"+rootSize+"),0) AS selected_bytes FROM "+table+" p WHERE "+where+" GROUP BY BINARY p.session_id,p.session_id", args...)
 	if err != nil {
 		return nil, "", err
 	}
@@ -371,7 +372,7 @@ func sessionPageBatchRows(ctx context.Context, tx *sql.Tx, table, scope string, 
 	}
 	fetchArgs := append(append([]any{}, matchArgs...), args...)
 	fetchArgs = append(fetchArgs, sessionPageTraceLimit+1)
-	rows, err := scanReadModelRows(ctx, tx, "SELECT p.session_id AS session_id,p.trace_id AS trace_id,"+prunedRow+" AS row_json,p.preview_json,p.source_revision,CASE WHEN "+match+" THEN 1 ELSE 0 END AS matched FROM "+table+" p WHERE "+where+" ORDER BY BINARY p.session_id ASC,p.start_ns ASC,BINARY p.trace_id ASC LIMIT ?", fetchArgs...)
+	rows, err := scanReadModelRows(ctx, tx, "SELECT p.session_id AS session_id,p.trace_id AS trace_id,"+prunedRow+" AS row_json,p.preview_json,p.source_revision"+rootColumns+",CASE WHEN "+match+" THEN 1 ELSE 0 END AS matched FROM "+table+" p WHERE "+where+" ORDER BY BINARY p.session_id ASC,p.start_ns ASC,BINARY p.trace_id ASC LIMIT ?", fetchArgs...)
 	if err != nil {
 		return nil, "", err
 	}
@@ -498,7 +499,7 @@ func (s *oceanBaseStore) sessionReadModelPage(ctx context.Context, org string, p
 		traces := make([]map[string]any, 0, len(rows))
 		matched := []string{}
 		for _, raw := range rows {
-			canonical, e := tracePageJSON(raw["row_json"])
+			canonical, e := projectionPageRow(raw["row_json"], raw[ingest.TraceProjectionRootColumn])
 			if e != nil {
 				return nil, fmt.Errorf("invalid session projection row: %w", e)
 			}

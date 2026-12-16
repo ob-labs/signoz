@@ -32,6 +32,15 @@ func expectLifecycleBaseReady(mock sqlmock.Sqlmock, generation int64) {
 	mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WithArgs("test_trace_projections", ingest.SessionTokenGeneratedBillableColumn).WillReturnRows(sqlmock.NewRows([]string{"kind", "extra", "expression"}).AddRow("tinyint(4)", "STORED GENERATED", ingest.SessionTokenGeneratedBillableExpr))
 }
 
+func expectLifecyclePreparationReady(mock sqlmock.Sqlmock, generation int64) {
+	expectLifecycleBaseReady(mock, generation)
+	mock.ExpectExec("CREATE TABLE IF NOT EXISTS .*trace_list_jobs").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("CREATE TABLE IF NOT EXISTS .*trace_list_rows").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery("SELECT COUNT.*information_schema.COLUMNS.*COLUMN_NAME='summary_state'").
+		WithArgs("test_trace_list_rows").
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+}
+
 func expectLifecycleSummaries(mock sqlmock.Sqlmock, topicsReady, modelsReady bool) {
 	probe := func(column string) *sqlmock.ExpectedQuery {
 		return mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WithArgs("test_trace_projections", column)
@@ -42,6 +51,7 @@ func expectLifecycleSummaries(mock sqlmock.Sqlmock, topicsReady, modelsReady boo
 	metadata := func() {
 		expect(ingest.TraceProjectionMetadataColumn, "longtext", ingest.TraceProjectionMetadataExpression)
 		expect(ingest.TraceProjectionContentColumn, "longtext", ingest.TraceProjectionContentExpression)
+		expect(ingest.TraceProjectionRootColumn, "longtext", ingest.TraceProjectionRootExpression)
 	}
 	topics := func() {
 		expect(ingest.TraceProjectionTopicsMaskColumn, "bigint(20)", ingest.TraceProjectionTopicsMaskExpression)
@@ -97,9 +107,7 @@ func TestProjectionLifecycleContentFailureDoesNotBlockReadyStatistics(t *testing
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
 	defer db.Close()
-	expectLifecycleBaseReady(mock, 7)
-	mock.ExpectExec("CREATE TABLE IF NOT EXISTS .*trace_list_jobs").WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectExec("CREATE TABLE IF NOT EXISTS .*trace_list_rows").WillReturnResult(sqlmock.NewResult(0, 0))
+	expectLifecyclePreparationReady(mock, 7)
 	expectLifecycleVersion(mock)
 	// Full existing statistics type/receipt/primary-key proof is consumed
 	// before an unrelated optional content definition is found incompatible.
@@ -130,9 +138,7 @@ func expectLifecycleStatisticsReady(mock sqlmock.Sqlmock, ready bool) {
 }
 
 func expectLifecycleSuspended(mock sqlmock.Sqlmock) {
-	expectLifecycleBaseReady(mock, 7)
-	mock.ExpectExec("CREATE TABLE IF NOT EXISTS .*trace_list_jobs").WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectExec("CREATE TABLE IF NOT EXISTS .*trace_list_rows").WillReturnResult(sqlmock.NewResult(0, 0))
+	expectLifecyclePreparationReady(mock, 7)
 	expectLifecycleVersion(mock)
 	expectLifecycleStatisticsReady(mock, false)
 	mock.ExpectQuery("SELECT generation FROM .*enabled=TRUE.*suspended=FALSE").WillReturnError(sql.ErrNoRows)
@@ -162,9 +168,7 @@ func TestProjectionLifecycleSuspendedStartResumesAfterTransientDDLFailure(t *tes
 	expectLifecycleSuspended(mock)
 	// The operator has resumed the base model. Exercise the real initializer's
 	// lease/DDL error path, followed by a now-ready schema on the next retry.
-	expectLifecycleBaseReady(mock, 8)
-	mock.ExpectExec("CREATE TABLE IF NOT EXISTS .*trace_list_jobs").WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectExec("CREATE TABLE IF NOT EXISTS .*trace_list_rows").WillReturnResult(sqlmock.NewResult(0, 0))
+	expectLifecyclePreparationReady(mock, 8)
 	expectLifecycleVersion(mock)
 	expectLifecycleStatisticsReady(mock, false)
 	mock.ExpectQuery("SELECT generation FROM").WillReturnRows(sqlmock.NewRows([]string{"generation"}).AddRow(8))
@@ -175,9 +179,7 @@ func TestProjectionLifecycleSuspendedStartResumesAfterTransientDDLFailure(t *tes
 	mock.ExpectExec("SET SESSION ob_query_timeout=10000000").WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectExec("UPDATE .*SET migration_owner='',migration_until=0 WHERE").WithArgs(sqlmock.AnyArg(), int64(8)).WillReturnResult(sqlmock.NewResult(0, 1))
 	expectLifecycleSummaries(mock, true, true)
-	expectLifecycleBaseReady(mock, 8)
-	mock.ExpectExec("CREATE TABLE IF NOT EXISTS .*trace_list_jobs").WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectExec("CREATE TABLE IF NOT EXISTS .*trace_list_rows").WillReturnResult(sqlmock.NewResult(0, 0))
+	expectLifecyclePreparationReady(mock, 8)
 	expectLifecycleVersion(mock)
 	expectLifecycleStatisticsReady(mock, true)
 	expectLifecycleContentReady(mock)
@@ -236,9 +238,7 @@ func TestProjectionLifecycleUnsupportedEngineStopsWithoutOptionalSchema(t *testi
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
 	defer db.Close()
-	expectLifecycleBaseReady(mock, 7)
-	mock.ExpectExec("CREATE TABLE IF NOT EXISTS .*trace_list_jobs").WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectExec("CREATE TABLE IF NOT EXISTS .*trace_list_rows").WillReturnResult(sqlmock.NewResult(0, 0))
+	expectLifecyclePreparationReady(mock, 7)
 	mock.ExpectQuery("SELECT VERSION").WillReturnRows(sqlmock.NewRows([]string{"version"}).AddRow("8.0.36-MySQL"))
 	expectLifecycleContentReady(mock)
 	mock.ExpectQuery("SELECT VERSION").WillReturnRows(sqlmock.NewRows([]string{"version"}).AddRow("8.0.36-MySQL"))
@@ -303,9 +303,7 @@ func TestProjectionLifecycleStatisticsFailureStillChecksSummaryReadiness(t *test
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
 	defer db.Close()
-	expectLifecycleBaseReady(mock, 7)
-	mock.ExpectExec("CREATE TABLE IF NOT EXISTS .*trace_list_jobs").WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectExec("CREATE TABLE IF NOT EXISTS .*trace_list_rows").WillReturnResult(sqlmock.NewResult(0, 0))
+	expectLifecyclePreparationReady(mock, 7)
 	failure := errors.New("optional statistics inspection unavailable")
 	mock.ExpectQuery("SELECT VERSION").WillReturnError(failure)
 	expectLifecycleSummaries(mock, true, true)
@@ -347,12 +345,18 @@ func TestProjectionLifecycleSuspendedMetricsUpgradeRemainsPending(t *testing.T) 
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
 	defer db.Close()
-	expectLifecycleBaseReady(mock, 7)
-	mock.ExpectExec("CREATE TABLE IF NOT EXISTS .*trace_list_jobs").WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectExec("CREATE TABLE IF NOT EXISTS .*trace_list_rows").WillReturnResult(sqlmock.NewResult(0, 0))
+	expectLifecyclePreparationReady(mock, 7)
 	expectLifecycleVersion(mock)
 	expectLifecycleStatisticsReady(mock, true)
-	columns := [][2]string{{ingest.TraceProjectionMetadataColumn, ingest.TraceProjectionMetadataExpression}, {ingest.TraceProjectionContentColumn, ingest.TraceProjectionContentExpression}, {ingest.TraceProjectionMetricsVersionColumn, ingest.TraceProjectionMetricsVersionExpression}, {ingest.TraceProjectionOperationPreviewsColumn, ingest.TraceProjectionOperationPreviewsExpression}}
+	pageColumns := [][2]string{
+		{ingest.TraceProjectionMetadataColumn, ingest.TraceProjectionMetadataExpression},
+		{ingest.TraceProjectionContentColumn, ingest.TraceProjectionContentExpression},
+		{ingest.TraceProjectionRootColumn, ingest.TraceProjectionRootExpression},
+	}
+	columns := append(pageColumns,
+		[2]string{ingest.TraceProjectionMetricsVersionColumn, ingest.TraceProjectionMetricsVersionExpression},
+		[2]string{ingest.TraceProjectionOperationPreviewsColumn, ingest.TraceProjectionOperationPreviewsExpression},
+	)
 	for _, column := range columns {
 		mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WithArgs("test_trace_projections", column[0]).WillReturnRows(sqlmock.NewRows([]string{"kind", "extra", "expression"}).AddRow("longtext", "STORED GENERATED", column[1]))
 	}
@@ -360,7 +364,7 @@ func TestProjectionLifecycleSuspendedMetricsUpgradeRemainsPending(t *testing.T) 
 		mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WithArgs("test_trace_projections", column).WillReturnError(sql.ErrNoRows)
 	}
 	mock.ExpectQuery("SELECT generation FROM .*enabled=TRUE.*suspended=FALSE").WillReturnError(sql.ErrNoRows)
-	for _, column := range columns[:2] {
+	for _, column := range pageColumns {
 		mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WithArgs("test_trace_projections", column[0]).WillReturnRows(sqlmock.NewRows([]string{"kind", "extra", "expression"}).AddRow("longtext", "STORED GENERATED", column[1]))
 	}
 	mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WithArgs("test_trace_projections", ingest.TraceProjectionMetadataColumn).WillReturnRows(sqlmock.NewRows([]string{"kind", "extra", "expression"}).AddRow("longtext", "STORED GENERATED", ingest.TraceProjectionMetadataExpression))
@@ -384,9 +388,7 @@ func TestProjectionLifecycleSuspendedFilterUpgradeRemainsPending(t *testing.T) {
 			db, mock, err := sqlmock.New()
 			require.NoError(t, err)
 			defer db.Close()
-			expectLifecycleBaseReady(mock, 7)
-			mock.ExpectExec("CREATE TABLE IF NOT EXISTS .*trace_list_jobs").WillReturnResult(sqlmock.NewResult(0, 0))
-			mock.ExpectExec("CREATE TABLE IF NOT EXISTS .*trace_list_rows").WillReturnResult(sqlmock.NewResult(0, 0))
+			expectLifecyclePreparationReady(mock, 7)
 			expectLifecycleVersion(mock)
 			expectLifecycleStatisticsReady(mock, true)
 			expectLifecycleSummaries(mock, tc.topicsReady, tc.modelsReady)

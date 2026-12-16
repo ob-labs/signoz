@@ -127,6 +127,47 @@ def run_background(action='worker'):
         raise AssertionError(run.stdout+'\n'+run.stderr)
     print(run.stdout, end='', flush=True)
 
+if mode in ('isolation', 'facets'):
+    def fetch(**changes):
+        query = TraceListQuery(space, None, {**params, **changes})
+        try:
+            with query_memory_scope():
+                return provider.query_traces(query)
+        except TraceQueryServiceError as exc:
+            assert exc.code == 3039, (exc.code, exc.reason)
+        run_background()
+        with query_memory_scope():
+            return provider.query_traces(query)
+
+    with patch.object(provider, '_context', return_value=(_SigNozClient(config), config)):
+        if mode == 'facets':
+            for ids, limited in [([3], True), ([1, 2], True), ([1], False)]:
+                wanted = [format(i, '032x') for i in ids]
+                page = fetch(filters=[{'field': 'trace_id', 'op': 'in', 'value': wanted}])
+                assert sorted(item['trace_id'] for item in page['data']) == wanted
+                assert page['meta']['complete'] and page['meta']['totalItems'] == len(ids)
+                assert page['meta'].get('unavailableFacets', []) == (['tags'] if limited else [])
+                assert len(page['facets']['tags']) == (0 if limited else 499)
+                assert page['facets']['env'] == [{'value': 'prod', 'count': len(ids)}]
+            by_tag = fetch(tags=['t-2-3'])
+            assert [item['trace_id'] for item in by_tag['data']] == [format(3, '032x')]
+            raise SystemExit(0)
+
+        first = fetch(page=1)
+        second = fetch(page=2)
+        assert [len(page['data']) for page in (first, second)] == [20, 2]
+        items = first['data'] + second['data']
+        assert len({row['trace_id'] for row in items}) == 22
+        assert first['meta']['totalItems'] == 22 and first['meta']['partialItems'] == 1
+        assert first['meta']['complete'] and not first['meta']['ioPreviewComplete']
+        assert all(row['ioPreview']['complete'] for row in items[:-1])
+        assert items[-1]['summaryPartial'] and items[-1]['span_count'] == 5
+        assert 'ioPreview' not in items[-1] and items[-1]['summaryReason'] == 'source_trace_payload_limit'
+        filtered = fetch(searchType='input', keyword='healthy')
+        assert filtered['meta']['totalItems'] == 21 and filtered['meta']['incompleteItems'] == 1
+        assert not filtered['meta']['complete'] and len(filtered['data']) == 20
+    raise SystemExit(0)
+
 def call(query, record=False):
     at = time.perf_counter()
     with query_memory_scope():

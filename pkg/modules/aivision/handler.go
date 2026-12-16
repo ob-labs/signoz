@@ -269,6 +269,8 @@ func (h *handler) TraceDetail(response http.ResponseWriter, request *http.Reques
 	}
 	params.TraceOutline = request.URL.Query().Get("view") == "outline"
 	params.TracePreview = request.URL.Query().Get("view") == "preview"
+	params.BoundedContent = request.URL.Query().Get("view") == "" && request.URL.Query().Get("media_view") == "1" &&
+		request.URL.Query().Get("bounded_content") == "1"
 	if !acquireTraceQuery(response) {
 		return
 	}

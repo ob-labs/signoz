@@ -41,6 +41,7 @@ func TestProjectionSummaryCapabilityRejectsUnstoredOrChangedExpressions(t *testi
 			mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WithArgs("test_trace_projections", TraceProjectionMetadataColumn).WillReturnRows(projectionSummaryColumnRows(tc.kind, tc.extra, tc.expression))
 			if tc.ready {
 				mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WithArgs("test_trace_projections", TraceProjectionContentColumn).WillReturnRows(projectionSummaryColumnRows("longtext", "STORED GENERATED", TraceProjectionContentExpression))
+				mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WithArgs("test_trace_projections", TraceProjectionRootColumn).WillReturnRows(projectionSummaryColumnRows("longtext", "STORED GENERATED", TraceProjectionRootExpression))
 			}
 			ready, err := TraceProjectionSummaryColumnsReady(context.Background(), db, "test")
 			require.NoError(t, err)
@@ -190,13 +191,13 @@ func TestProjectionSummaryMigrationRechecksConflictBeforeAnyAlter(t *testing.T) 
 		mock.ExpectQuery(probe).WillReturnError(sql.ErrNoRows)
 	}
 	expectProjectionSummaryMigrationLease(mock)
-	for i, column := range traceProjectionSummaryColumns()[:4] {
+	for _, column := range traceProjectionSummaryColumns() {
 		expect := mock.ExpectQuery(probe).WithArgs("test_trace_projections", column[0])
-		if i == 3 {
+		if column[0] == TraceProjectionOperationPreviewsColumn {
 			expect.WillReturnRows(projectionSummaryColumnRows("longtext", "", "'{}'"))
-		} else {
-			expect.WillReturnError(sql.ErrNoRows)
+			break
 		}
+		expect.WillReturnError(sql.ErrNoRows)
 	}
 	expectProjectionSummaryMigrationRelease(mock)
 	err = InitializeTraceProjectionSummaries(context.Background(), db, "test")
@@ -245,7 +246,9 @@ func TestOceanBaseProjectionSummaryColumnsBackfillAndUpdates(t *testing.T) {
 		suffix := suffix
 		defer func() { _, e := db.Exec("DROP TABLE IF EXISTS " + tableName(prefix, suffix)); require.NoError(t, e) }()
 	}
-	_, err = db.Exec("CREATE TABLE " + tableName(prefix, "trace_projections") + " (id INT PRIMARY KEY,row_json LONGTEXT NOT NULL) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin")
+	// Simulate the deployed metadata column. Startup must accept its original
+	// definition and backfill the new fields without replacing it.
+	_, err = db.Exec("CREATE TABLE " + tableName(prefix, "trace_projections") + " (id INT PRIMARY KEY,row_json LONGTEXT NOT NULL," + TraceProjectionMetadataColumn + " LONGTEXT GENERATED ALWAYS AS (" + TraceProjectionMetadataExpression + ") STORED) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin")
 	require.NoError(t, err)
 	require.NoError(t, ensureProjectionMaintenanceControl(ctx, db, prefix))
 	_, err = db.Exec("UPDATE " + tableName(prefix, "projection_maintenance") + " SET enabled=TRUE,suspended=FALSE,rebuild_required=FALSE,schema_version=1,generation=7 WHERE id=1")
@@ -254,13 +257,26 @@ func TestOceanBaseProjectionSummaryColumnsBackfillAndUpdates(t *testing.T) {
 	operationPreview := map[string]any{"name": "operation", "latency": 1, "status": 1, "input": "selected input", "output": "selected output", "input_truncated": false, "output_truncated": true}
 	body, err := json.Marshal(map[string]any{"trace_id": "01", "userId": nil, "usage": map[string]any{"total": json.Number("9007199254740993")}, "coverage": map[string]any{"billableCalls": 1}, "_contentComplete": false, "attributes.gen_ai.input.messages": fullInput, "attributes.gen_ai.output.messages": "answer", "attributes.unknown.io": strings.Repeat("raw ", 100000), "_statistics": strings.Repeat("removed ", 100000), "_metrics": map[string]any{"version": "private"}, "_operation_previews": map[string]any{"op": operationPreview}})
 	require.NoError(t, err)
-	_, err = db.Exec("INSERT INTO "+tableName(prefix, "trace_projections")+" VALUES (1,?)", string(body))
+	_, err = db.Exec("INSERT INTO "+tableName(prefix, "trace_projections")+" (id,row_json) VALUES (1,?)", string(body))
 	require.NoError(t, err)
+	const evidence = `{"root_status":"unset","root_error_marked":false,"root_end_time_unix_nano":"1800000000049000000"}`
 	const topicSources = `[{"topic":"pdf","direction":"output","spanId":"ad","spanStartNs":"9007199254740993","sourceRevision":"43"}]`
 	const models = `["model-A","model-a","模型_100%"]`
-	_, err = db.Exec("INSERT INTO "+tableName(prefix, "trace_projections")+" VALUES (100,?)", `{"_contentIndexV1":{"mask":65536,"sources":`+topicSources+`,"models":`+models+`}}`)
+	_, err = db.Exec("INSERT INTO "+tableName(prefix, "trace_projections")+" (id,row_json) VALUES (101,?),(100,?)", evidence, `{"_contentIndexV1":{"mask":65536,"sources":`+topicSources+`,"models":`+models+`}}`)
 	require.NoError(t, err)
 	require.NoError(t, InitializeTraceProjectionSummaries(ctx, db, prefix))
+	require.NoError(t, InitializeTraceProjectionSummaries(ctx, db, prefix))
+	readRoot := func(id int) string {
+		t.Helper()
+		var root string
+		require.NoError(t, db.QueryRow("SELECT "+TraceProjectionRootColumn+" FROM "+tableName(prefix, "trace_projections")+" WHERE id=?", id).Scan(&root))
+		return root
+	}
+	require.JSONEq(t, `{"root_status":null,"root_error_marked":null,"root_end_time_unix_nano":null}`, readRoot(1))
+	require.JSONEq(t, evidence, readRoot(101))
+	_, err = db.Exec("UPDATE " + tableName(prefix, "trace_projections") + " SET row_json=JSON_SET(row_json,'$.root_end_time_unix_nano',NULL) WHERE id=101")
+	require.NoError(t, err)
+	require.JSONEq(t, `{"root_status":"unset","root_error_marked":false,"root_end_time_unix_nano":null}`, readRoot(101))
 	ready, err := TraceProjectionSummaryColumnsReady(ctx, db, prefix)
 	require.NoError(t, err)
 	require.True(t, ready)

@@ -12,12 +12,12 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 const traceReadModelContract = "native-trace-read-model-v1"
@@ -93,29 +93,22 @@ func validateTraceProjection(p traceProjection) error {
 	if _, _, err := projectionTimes(p); err != nil {
 		return err
 	}
-	if preview["version"] != "native-trace-preview-v1" || preview["complete"] != true {
-		return fmt.Errorf("invalid projection preview contract")
+	if !validTraceRootEvidence(row) {
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid projection root evidence")
 	}
-	for _, key := range []string{"inputTruncated", "outputTruncated"} {
-		if _, ok := preview[key].(bool); !ok {
-			return fmt.Errorf("invalid projection preview truncation")
-		}
+	if _, present := row["root_status"]; present && row["status_code"] != json.Number(strconv.Itoa(p.Status)) {
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "projection status differs from root evidence")
 	}
-	for _, key := range []string{"input", "output"} {
-		value, present := preview[key]
-		if !present {
-			return fmt.Errorf("invalid projection preview text")
-		}
-		if value == nil {
-			continue
-		}
-		text, ok := value.(string)
-		if !ok || utf8.RuneCountInString(text) > 1024 {
-			return fmt.Errorf("invalid projection preview text")
-		}
+	if !validTracePreview(preview, row["rootObservationId"]) {
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid projection preview contract")
 	}
-	if root, ok := preview["rootObservationId"].(string); !ok || len(root) > 255 {
-		return fmt.Errorf("invalid projection preview root")
+	// Publishers may duplicate the preview in the canonical row. Do not
+	// persist conflicting v2 provenance in the two representations.
+	if embedded, present := row["ioPreview"]; present {
+		duplicate, _ := embedded.(map[string]any)
+		if (preview["version"] == "native-trace-preview-v2" || duplicate["version"] == "native-trace-preview-v2") && !reflect.DeepEqual(duplicate, preview) {
+			return errors.NewInvalidInputf(errors.CodeInvalidInput, "inconsistent projection preview")
+		}
 	}
 
 	if topics, present := row["_contentIndexV1"]; present {
@@ -215,7 +208,7 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch action {
-	case "list-prepare", "list-page", "list-work", "list-publish", "source-page", "page", "window", "metrics-window", "metrics-aggregate", "operation-page", "batch-snapshot", "sessions/page", "sessions/recovery", "snapshot":
+	case "list-prepare", "list-page", "list-work", "list-publish", "list-metadata", "source-page", "page", "window", "metrics-window", "metrics-aggregate", "operation-page", "batch-snapshot", "sessions/page", "sessions/recovery", "snapshot":
 		if !acquireTraceQuery(w) {
 			return
 		}
@@ -228,6 +221,12 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 	switch action {
 	case "list-prepare", "list-page", "list-work", "list-publish":
 		result, err = h.traceListPreparedAction(r, ctx, org, action)
+	case "list-metadata":
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w, http.MethodGet)
+			return
+		}
+		result, err = h.traceListMetadata(ctx, org, r)
 	case "source-page":
 		if r.Method != http.MethodGet {
 			methodNotAllowed(w, http.MethodGet)
@@ -1358,10 +1357,10 @@ func (s *oceanBaseStore) readModelPage(ctx context.Context, org string, p native
 	// were published. Only parse content in SQL when this cheap bound is too
 	// large; keep the same page and snapshot for sizing and fetching.
 	rowSQL := readModelStoredRowJSONSQL(p.MetadataOnly)
-	extraSize, extraColumns := "", ""
+	extraSize, extraColumns := rootEvidenceSQL(p.MetadataOnly)
 	if p.Topics != nil {
-		extraSize = "+OCTET_LENGTH(p." + ingest.TraceProjectionTopicsSourcesColumn + ")"
-		extraColumns = ",p." + ingest.TraceProjectionTopicsSourcesColumn + ",p." + ingest.TraceProjectionTopicsMaskColumn
+		extraSize += "+OCTET_LENGTH(p." + ingest.TraceProjectionTopicsSourcesColumn + ")"
+		extraColumns += ",p." + ingest.TraceProjectionTopicsSourcesColumn + ",p." + ingest.TraceProjectionTopicsMaskColumn
 	}
 	if p.ObservationModel != "" {
 		extraSize += "+OCTET_LENGTH(p." + ingest.TraceProjectionModelsColumn + ")"
@@ -1393,7 +1392,7 @@ func (s *oceanBaseStore) readModelPage(ctx context.Context, org string, p native
 	}
 	data := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
-		canonical, err := tracePageJSON(row["row_json"])
+		canonical, err := projectionPageRow(row["row_json"], row[ingest.TraceProjectionRootColumn])
 		if err != nil {
 			return readModelUnsupported("projection_row_invalid"), nil
 		}

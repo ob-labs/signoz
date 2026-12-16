@@ -6,6 +6,12 @@ import (
 	"testing"
 )
 
+func TestNormalizeNativeSpanWithoutStatusMessage(t *testing.T) {
+	row := map[string]any{"status_code": int64(1), "status_message": nil}
+	normalizeNativeSpan(row)
+	assertEqual(t, "status", row["status"], map[string]any{"code": "OK", "message": ""})
+}
+
 func TestNormalizeNativeSpanMatchesAIVisionShape(t *testing.T) {
 	row := map[string]any{
 		"start_time_unix_nano": int64(1_788_931_701_938_694_445),

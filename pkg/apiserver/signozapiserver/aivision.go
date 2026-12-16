@@ -32,6 +32,7 @@ func (provider *provider) addAIVisionRoutes(router *mux.Router) error {
 		{"traces/read-model/page", "GET", "ReadModelPage", h.ReadModel, traces},
 		{"traces/read-model/list-prepare", "POST", "ReadModelListPrepare", h.ReadModel, traces},
 		{"traces/read-model/list-page", "GET", "ReadModelListPage", h.ReadModel, traces},
+		{"traces/read-model/list-metadata", "GET", "ReadModelListMetadata", h.ReadModel, traces},
 		{"traces/read-model/capabilities", "GET", "ReadModelCapabilities", h.ReadModel, traces},
 		{"traces/read-model/window", "GET", "ReadModelWindow", h.ReadModel, traces},
 		{"traces/read-model/metrics-window", "GET", "ReadModelMetricsWindow", h.ReadModel, traces},

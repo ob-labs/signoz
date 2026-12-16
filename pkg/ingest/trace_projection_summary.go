@@ -17,6 +17,13 @@ const TraceProjectionSummaryMigrationTimeout = 15 * time.Minute
 const traceProjectionSummaryLeaseDuration = TraceProjectionSummaryMigrationTimeout + 5*time.Minute
 
 const TraceProjectionMetadataColumn = "metadata_json_v1"
+
+// Keep metadata_json_v1 unchanged for upgrades and rollback. This small
+// supplement is backfilled under the same lease as the other stored columns.
+// It avoids duplicating the full metadata or parsing row_json during a read.
+const TraceProjectionRootColumn = "root_evidence_json_v1"
+const TraceProjectionRootExpression = "JSON_OBJECT('root_status',JSON_EXTRACT(row_json,'$.root_status'),'root_end_time_unix_nano',JSON_EXTRACT(row_json,'$.root_end_time_unix_nano'),'root_error_marked',JSON_EXTRACT(row_json,'$.root_error_marked'))"
+
 const TraceProjectionMetricsColumn = "metrics_json_v1"
 const TraceProjectionMetricsExpression = "JSON_EXTRACT(row_json,'$._metrics')"
 const TraceProjectionRowKeysColumn = "row_keys_json_v1"
@@ -78,15 +85,22 @@ func traceProjectionModelsColumn() [3]string {
 	return [3]string{TraceProjectionModelsColumn, "LONGTEXT", TraceProjectionModelsExpression}
 }
 
-func traceProjectionSummaryColumns() [][3]string {
-	columns := append([][3]string{
+func traceProjectionPageColumns() [][3]string {
+	return [][3]string{
 		{TraceProjectionMetadataColumn, "LONGTEXT", TraceProjectionMetadataExpression},
 		{TraceProjectionContentColumn, "LONGTEXT", TraceProjectionContentExpression},
-		{TraceProjectionMetricsVersionColumn, "LONGTEXT", TraceProjectionMetricsVersionExpression},
-		{TraceProjectionOperationPreviewsColumn, "LONGTEXT", TraceProjectionOperationPreviewsExpression},
-		{TraceProjectionMetricsColumn, "LONGTEXT", TraceProjectionMetricsExpression},
-		{TraceProjectionRowKeysColumn, "LONGTEXT", TraceProjectionRowKeysExpression},
-	}, traceProjectionTopicsColumns()...)
+		{TraceProjectionRootColumn, "LONGTEXT", TraceProjectionRootExpression},
+	}
+}
+
+func traceProjectionSummaryColumns() [][3]string {
+	columns := append(traceProjectionPageColumns(),
+		[3]string{TraceProjectionMetricsVersionColumn, "LONGTEXT", TraceProjectionMetricsVersionExpression},
+		[3]string{TraceProjectionOperationPreviewsColumn, "LONGTEXT", TraceProjectionOperationPreviewsExpression},
+		[3]string{TraceProjectionMetricsColumn, "LONGTEXT", TraceProjectionMetricsExpression},
+		[3]string{TraceProjectionRowKeysColumn, "LONGTEXT", TraceProjectionRowKeysExpression},
+	)
+	columns = append(columns, traceProjectionTopicsColumns()...)
 	return append(columns, traceProjectionModelsColumn())
 }
 
@@ -111,7 +125,7 @@ func traceProjectionSummaryDefinition(ctx context.Context, db statisticsSchemaRe
 // Query handlers inspect capability inside their snapshot and never run DDL.
 // Ordinary/virtual/conflicting columns cannot establish a persisted-size proof.
 func TraceProjectionSummaryColumnsReady(ctx context.Context, db statisticsSchemaReader, prefix string) (bool, error) {
-	for _, column := range traceProjectionSummaryColumns()[:2] {
+	for _, column := range traceProjectionPageColumns() {
 		ready, _, err := traceProjectionSummaryDefinition(ctx, db, prefix, column)
 		if err != nil || !ready {
 			return false, err

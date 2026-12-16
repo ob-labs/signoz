@@ -24,10 +24,12 @@ func TestSessionStoredSummaryPreservesCompleteGroupsWithoutRawJSON(t *testing.T)
 			tx, err := db.Begin()
 			require.NoError(t, err)
 			column := "metadata_json_v1"
+			supplementSize := `.*OCTET_LENGTH\(p\.root_evidence_json_v1\)`
 			if includeContent {
 				column = "content_json_v1"
+				supplementSize = ""
 			}
-			mock.ExpectQuery(`SELECT p\.session_id,COUNT\(\*\).*OCTET_LENGTH\(p\.`+column+`\)`).WithArgs("org", "s", "s").WillReturnRows(sqlmock.NewRows([]string{"session_id", "trace_count", "selected_bytes"}).AddRow("s", 2, 2000))
+			mock.ExpectQuery(`SELECT p\.session_id,COUNT\(\*\).*OCTET_LENGTH\(p\.`+column+`\)`+supplementSize).WithArgs("org", "s", "s").WillReturnRows(sqlmock.NewRows([]string{"session_id", "trace_count", "selected_bytes"}).AddRow("s", 2, 2000))
 			input := "complete content after the preview tail"
 			mock.ExpectQuery(`SELECT p\.session_id AS session_id,p\.trace_id AS trace_id,p\.`+column+` AS row_json`).WithArgs("org", "s", "s", sessionPageTraceLimit+1).WillReturnRows(sqlmock.NewRows([]string{"session_id", "trace_id", "row_json", "preview_json", "source_revision", "matched"}).AddRow("s", "01", `{"trace_id":"01","attributes.gen_ai.input.messages":null}`, `{}`, 1, 0).AddRow("s", "02", `{"trace_id":"02","attributes.gen_ai.input.messages":"`+input+`"}`, `{}`, 1, 1))
 			mock.ExpectRollback()
@@ -61,7 +63,7 @@ func TestSessionStoredSummaryBudgetRejectsBeforeJSONFetch(t *testing.T) {
 }
 
 func expectProjectionSummaryCapability(mock sqlmock.Sqlmock) {
-	for _, column := range [][2]string{{ingest.TraceProjectionMetadataColumn, ingest.TraceProjectionMetadataExpression}, {ingest.TraceProjectionContentColumn, ingest.TraceProjectionContentExpression}} {
+	for _, column := range [][2]string{{ingest.TraceProjectionMetadataColumn, ingest.TraceProjectionMetadataExpression}, {ingest.TraceProjectionContentColumn, ingest.TraceProjectionContentExpression}, {ingest.TraceProjectionRootColumn, ingest.TraceProjectionRootExpression}} {
 		mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WithArgs("test_trace_projections", column[0]).WillReturnRows(sqlmock.NewRows([]string{"kind", "extra", "expression"}).AddRow("longtext", "STORED GENERATED", column[1]))
 	}
 }
@@ -143,5 +145,17 @@ func TestCanonicalSummaryInspectionFailureIsNotSuccessfulFallback(t *testing.T) 
 			require.Nil(t, result)
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
+	}
+}
+
+func TestProjectionPageRejectsInvalidStoredRootEvidence(t *testing.T) {
+	for _, root := range []string{
+		`{"root_status":null,"root_error_marked":null,"other":null}`,
+		`{"root_status":"unknown","root_error_marked":false}`,
+		`{"root_status":"ok","root_error_marked":false,"root_end_time_unix_nano":null}`,
+		`{"root_status":"unset","root_error_marked":false,"root_end_time_unix_nano":"11"}`,
+	} {
+		_, err := projectionPageRow(`{"status_code":0,"start_time_unix_nano":"1","end_time_unix_nano":"10"}`, root)
+		require.Error(t, err)
 	}
 }

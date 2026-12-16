@@ -17,6 +17,7 @@ const traceSourcePageContract = "native-trace-source-pages-v1"
 const sourcePageByteLimit = 2 << 20
 const sourcePageFragmentByteLimit = 1280 << 10
 const sourcePageTraceByteLimit = 128 << 20
+const sourcePageSpanByteLimit = 32 << 20
 const sourcePageSpanLimit = 128
 
 // The cursor is a scope-bound continuation, never an authorization credential.
@@ -147,7 +148,7 @@ func (s *oceanBaseStore) traceSourcePage(ctx context.Context, org, space, trace,
 	if err = tx.QueryRowContext(ctx, "SELECT COUNT(*),COALESCE(SUM("+nativeSpanSourceBytesSQL()+"),0),COALESCE(MAX("+nativeSpanSourceBytesSQL()+"),0) FROM "+s.tracesTable()+" WHERE "+scope, args...).Scan(&rawCount, &rawBytes, &maxRawBytes); err != nil {
 		return nil, err
 	}
-	if rawCount < 1 || rawCount > 100000 || rawBytes > sourcePageTraceByteLimit || maxRawBytes > 32*1024*1024 {
+	if rawCount < 1 || rawCount > 100000 || rawBytes > sourcePageTraceByteLimit || maxRawBytes > sourcePageSpanByteLimit {
 		return readModelUnsupported("source_trace_payload_limit"), nil
 	}
 	if rawCursor == "" {

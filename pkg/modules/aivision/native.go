@@ -51,6 +51,7 @@ type nativeListParams struct {
 	SpansOnly         bool
 	TraceOutline      bool
 	TracePreview      bool
+	BoundedContent    bool
 }
 
 const nativeSpanProjection = `trace_id,
@@ -81,6 +82,11 @@ const maxTraceOutlineSpans = 10000
 const maxTraceOutlineBytes = 16 * 1024 * 1024
 const maxTracePreviewSpans = 128
 const maxTracePreviewSourceBytes = 256 * 1024
+
+// Exact list filters inspect complete recorded content. A larger source
+// belongs in the background preparation path, before decoding any bodies.
+const maxTraceContentSpans = 10000
+const maxTraceContentSourceBytes = 32 << 20
 
 // A storage commit changes this token even when an upsert keeps the span ID,
 // timestamps and body length. Keep the SCN lossless across JSON/JavaScript.
@@ -175,6 +181,13 @@ const outlineEffectiveAttributes = "CASE WHEN JSON_CONTAINS(COALESCE(JSON_KEYS("
 	"(SELECT COALESCE(JSON_OBJECTAGG(attr_key, NULL), JSON_OBJECT()) FROM JSON_TABLE(JSON_KEYS(" + outlineNormalized +
 	"), '$[*]' COLUMNS(attr_key TEXT PATH '$')) AS normalized_keys)), " + outlineNormalized + ") END"
 
+// Guard both JSON_TABLE inputs before parsing or merging the original and
+// normalized bodies. The resource projection remains independent so an
+// oversized body never supplies or bypasses the authenticated span scope.
+const outlineAttributeBytes = "OCTET_LENGTH(COALESCE(trace_span.attributes,''))"
+
+var outlineBodySkipped = fmt.Sprintf(outlineAttributeBytes+" + OCTET_LENGTH(COALESCE(trace_span.payload,'')) > %d", sourcePageSpanByteLimit)
+
 func traceOutlineFields(column, alias string, scalars, environment, pricingScalars, pricingObjects []string) outlineFields {
 	var args, columns, pricingClipped, environmentClipped []string
 	var traceUpdateKeys string
@@ -231,7 +244,7 @@ func traceOutlineFields(column, alias string, scalars, environment, pricingScala
 	if column == "attributes" {
 		// SDK trace updates can come from any observation. Preserve their
 		// JSON types and distinguish an explicit clear from a missing key.
-		var present []string
+		var present, updateKeys []string
 		for _, update := range []struct {
 			key      string
 			maxBytes int
@@ -245,9 +258,12 @@ func traceOutlineFields(column, alias string, scalars, environment, pricingScala
 				fmt.Sprintf(`has_%s INT EXISTS PATH '$."%s"'`, field, update.key))
 			value := alias + "." + field
 			args = append(args, "'"+update.key+"'", fmt.Sprintf("CASE WHEN OCTET_LENGTH(JSON_UNQUOTE(%s)) <= %d THEN %s END", value, update.maxBytes, value))
+			updateKeys = append(updateKeys, update.key)
 			present = append(present, fmt.Sprintf("IF(%s.has_%s = 1, '%s', NULL)", alias, field, update.key))
 		}
-		traceUpdateKeys = "CONCAT_WS(' ', " + strings.Join(present, ", ") + ")"
+		// An omitted body can contain updates. Mask stale values using the
+		// same explicit-null semantics as an individual oversized SDK field.
+		traceUpdateKeys = "CASE WHEN " + outlineBodySkipped + " THEN '" + strings.Join(updateKeys, " ") + "' ELSE CONCAT_WS(' ', " + strings.Join(present, ", ") + ") END"
 	}
 	projectedObject := "JSON_OBJECT(" + strings.Join(args, ", ") + ")"
 	if column == "attributes" {
@@ -259,14 +275,19 @@ func traceOutlineFields(column, alias string, scalars, environment, pricingScala
 	document := "COALESCE(NULLIF(trace_span." + column + ", ''), '{}')"
 	var join string
 	if column == "attributes" {
-		document = outlineEffectiveAttributes
+		// Keep normalized metadata when only the legacy payload is
+		// oversized. Large events and links require no attribute omission.
+		document = fmt.Sprintf("CASE WHEN "+outlineAttributeBytes+" > %d THEN '{}' ELSE %s END", sourcePageSpanByteLimit, outlineEffectiveAttributes)
+		payload := "CASE WHEN " + outlineBodySkipped + " THEN '{}' ELSE " + nativeSpanPayloadObjectSQL("trace_span.payload") + " END"
+		pricingClipped = append(pricingClipped, outlineBodySkipped)
+		environmentClipped = append(environmentClipped, outlineBodySkipped)
 		payloadColumns := []string{"legacy_attrs JSON PATH '$.attributes' NULL ON EMPTY NULL ON ERROR"}
 		for i, key := range outlineResourceEnvironmentKeys {
 			field := fmt.Sprintf("flat_env_%d", i)
 			payloadColumns = append(payloadColumns, fmt.Sprintf(`%s INT EXISTS PATH '$."resource.attributes.%s"'`, field, key))
 			environmentClipped = append(environmentClipped, "outline_payload."+field+" = 1")
 		}
-		join = ", JSON_TABLE(" + nativeSpanPayloadObjectSQL("trace_span.payload") + ", '$' COLUMNS (" + strings.Join(payloadColumns, ", ") + ")) AS outline_payload"
+		join = ", JSON_TABLE(" + payload + ", '$' COLUMNS (" + strings.Join(payloadColumns, ", ") + ")) AS outline_payload"
 		projection += ", CASE WHEN " + strings.Join(pricingClipped, " OR ") +
 			" THEN 'clipped' ELSE 'complete' END AS outline_pricing_evidence"
 	}
@@ -367,7 +388,12 @@ func (store *oceanBaseStore) getTraceDetail(ctx context.Context, orgID, traceID 
 		query := fmt.Sprintf("SELECT %s\n\tFROM %s WHERE %s ORDER BY timestamp ASC LIMIT %d", nativeTraceOutlineProjection, source, where, maxRows+1)
 		return store.readTraceOutline(ctx, traceID, query, args, maxRows)
 	}
-	if params.TracePreview {
+	guarded := params.TracePreview || params.BoundedContent
+	if guarded {
+		maxSpans, maxBytes := maxTracePreviewSpans, maxTracePreviewSourceBytes
+		if params.BoundedContent {
+			maxSpans, maxBytes = min(maxTraceContentSpans, store.cfg.MaxLimit), maxTraceContentSourceBytes
+		}
 		// Check the whole scoped trace and fetch its bodies in one database
 		// snapshot. An over-budget trace never returns a body from storage.
 		gate := "SELECT COUNT(*) AS preview_count, SUM(" + nativeSpanSourceBytesSQL() +
@@ -375,7 +401,7 @@ func (store *oceanBaseStore) getTraceDetail(ctx context.Context, orgID, traceID 
 		// Resolve the row SCN against the physical table inside the join.
 		versioned := "(SELECT trace_span.*, " + nativeSpanRevision + " FROM " + source + " AS trace_span) versioned_spans"
 		source = "(" + gate + ") preview_gate JOIN " + versioned +
-			fmt.Sprintf(" ON preview_count <= %d AND preview_bytes <= %d AND (", maxTracePreviewSpans, maxTracePreviewSourceBytes) + where + ")"
+			fmt.Sprintf(" ON preview_count <= %d AND preview_bytes <= %d AND (", maxSpans, maxBytes) + where + ")"
 		args = append(args, args...)
 		where = "1=1"
 		projection = store.pilotStatusProjection("versioned_spans") + ", preview_count, source_row_revision"
@@ -392,7 +418,7 @@ func (store *oceanBaseStore) getTraceDetail(ctx context.Context, orgID, traceID 
 		return nativeTraceDetailResponse{}, err
 	}
 	if len(rows) == 0 {
-		if params.TracePreview {
+		if guarded {
 			// The guard filters both missing and over-budget traces. Distinguish
 			// them with a scoped scalar; do not retry the body query.
 			count, err := store.getTraceSpanCount(ctx, orgID, traceID, params)
@@ -405,7 +431,7 @@ func (store *oceanBaseStore) getTraceDetail(ctx context.Context, orgID, traceID 
 		}
 		return nativeTraceDetailResponse{}, errNotFound
 	}
-	if params.TracePreview {
+	if guarded {
 		count, err := firstInt(rows, "preview_count")
 		if err != nil {
 			return nativeTraceDetailResponse{}, err
@@ -460,6 +486,9 @@ func (store *oceanBaseStore) readTraceOutline(ctx context.Context, traceID, quer
 			previewBytes += size
 		}
 		delete(row, "preview_source_bytes")
+		if size > sourcePageSpanByteLimit {
+			row["contentUnavailableReason"] = "span_payload_limit"
+		}
 		if row["outline_pricing_evidence"] == nil {
 			delete(row, "outline_pricing_evidence")
 		}
@@ -602,9 +631,10 @@ func normalizeNativeSpan(row map[string]any) {
 	case 2:
 		statusName = "ERROR"
 	}
+	message, _ := row["status_message"].(string)
 	row["status"] = map[string]any{
 		"code":    statusName,
-		"message": fmt.Sprint(row["status_message"]),
+		"message": message,
 	}
 	delete(row, "status_code")
 	delete(row, "status_message")
@@ -1613,10 +1643,27 @@ func (store *oceanBaseStore) getSpanBatch(ctx context.Context, orgID string, par
 	if err != nil {
 		return nativeSpanBatchResponse{}, err
 	}
+	// Bound only the requested spans, in the same snapshot as the read.
+	// A large sibling must not block the selected span. Do not silently
+	// drop members from a batch that exceeds either source limit.
 	projection := store.pilotStatusProjection("trace_span") + ", " + nativeSpanRevision
-	rows, err := store.queryRows(ctx, "SELECT "+projection+" FROM "+store.tracesTable()+" AS trace_span WHERE "+where+" ORDER BY timestamp ASC", args...)
+	size := nativeSpanSourceBytesSQL()
+	gate := "SELECT MAX(" + size + ") AS max_bytes, SUM(" + size + ") AS total_bytes FROM " + store.tracesTable() + " WHERE " + where
+	query := "SELECT " + projection +
+		" FROM (" + gate + ") span_gate JOIN " + store.tracesTable() + " AS trace_span" +
+		fmt.Sprintf(" ON max_bytes <= %d AND total_bytes <= %d AND (", sourcePageSpanByteLimit, sourcePageTraceByteLimit) + where + ") ORDER BY timestamp ASC"
+	rows, err := store.queryRows(ctx, query, append(args, args...)...)
 	if err != nil {
 		return nativeSpanBatchResponse{}, err
+	}
+	if len(rows) == 0 {
+		count, err := store.getTraceSpanCount(ctx, orgID, params.TraceID, params)
+		if err != nil {
+			return nativeSpanBatchResponse{}, err
+		}
+		if count.SpanCount > 0 {
+			return nativeSpanBatchResponse{}, errTraceWindowPayloadBudget
+		}
 	}
 	for _, row := range rows {
 		if resource, ok := row["resource_attributes"]; ok {
