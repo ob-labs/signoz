@@ -1,0 +1,28 @@
+pkg/modules/aivision/pilot_dashboard.go
+  s_44442941f48271::t_b6c5c14ff23059 105-112,115-116,119-127,133-148,158-159
+pkg/modules/aivision/codex_dashboard_integration_test.go
+  s_44442941f48271::t_c6ee8dd7815bc1 276,301-306,356-365,373-379,412-414,416-430,438
+pkg/modules/aivision/pilot_dashboard_test.go
+  s_44442941f48271::t_830a832e11d7e5 56-78
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "fe9eee6b807973f448cf884a11e9410edc0946ae",
+  "prompts": {},
+  "sessions": {
+    "s_44442941f48271": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a281d2-4cb3-7073-a6df-81631582d19e",
+        "model": "group/keygate-bb43a640f04c8e55"
+      },
+      "human_author": "laochou.sc <laochou.sc@digital-engine.com>"
+    }
+  },
+  "trace_turns": {
+    "t_830a832e11d7e5": 40,
+    "t_b6c5c14ff23059": 40,
+    "t_c6ee8dd7815bc1": 40
+  }
+}
