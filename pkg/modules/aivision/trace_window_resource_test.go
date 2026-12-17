@@ -3,7 +3,6 @@ package aivision
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"log/slog"
 	"net/http/httptest"
 	"strings"
@@ -71,7 +70,7 @@ func TestTraceWindowInvalidScopeRemains400(t *testing.T) {
 }
 
 func TestBackendErrorPreservesClientAndRateLimitSemantics(t *testing.T) {
-	h := &handler{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	h := &handler{logger: slog.New(slog.DiscardHandler)}
 	cases := []struct {
 		name        string
 		err         error

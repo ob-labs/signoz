@@ -130,7 +130,7 @@ func AddToRouter(router *mux.Router, cfg Config, logger *slog.Logger) error {
 		logger.Warn("trace page metadata unavailable; ingestion retained", "error", err)
 	}
 	if err := InitializeLogQueryAttributes(context.Background(), db, cfg.TablePrefix); err != nil {
-		logger.Warn("log query attributes unavailable; dashboards fail until migration completes", "error", err)
+		logger.WarnContext(context.Background(), "log query attributes unavailable; dashboards fail until migration completes", slog.Any("error", err))
 	}
 	initCtx, initCancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	if err := initializeProjectionMaintenance(initCtx, db, cfg); err != nil {

@@ -3,10 +3,10 @@ package ingest
 import (
 	"context"
 	"database/sql"
-	"errors"
-	"fmt"
 	"strings"
 	"time"
+
+	"github.com/SigNoz/signoz/pkg/errors"
 )
 
 // Dashboard and event queries parse only the normalized attributes. Storing
@@ -19,7 +19,7 @@ const logQueryAttributesStoredExpression = `JSON_REMOVE(` + "`attributes`" + `,'
 
 func logQueryAttributesDefinition(ctx context.Context, db statisticsSchemaReader, prefix string) (bool, bool, error) {
 	if !tablePrefixPattern.MatchString(prefix) {
-		return false, false, fmt.Errorf("invalid table prefix")
+		return false, false, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid table prefix")
 	}
 	var kind, extra string
 	var expression sql.NullString
@@ -45,7 +45,7 @@ func InitializeLogQueryAttributes(ctx context.Context, db *sql.DB, prefix string
 		return err
 	}
 	if exists {
-		return fmt.Errorf("incompatible log query attributes column")
+		return errors.NewInternalf(errors.CodeInternal, "incompatible log query attributes column")
 	}
 	return withProjectionMigrationTimeout(ctx, db, 10*time.Minute, func(conn *sql.Conn) error {
 		ready, exists, err := logQueryAttributesDefinition(ctx, conn, prefix)
@@ -53,7 +53,7 @@ func InitializeLogQueryAttributes(ctx context.Context, db *sql.DB, prefix string
 			return err
 		}
 		if exists {
-			return fmt.Errorf("incompatible log query attributes column")
+			return errors.NewInternalf(errors.CodeInternal, "incompatible log query attributes column")
 		}
 		if _, err := conn.ExecContext(ctx, "ALTER TABLE "+tableName(prefix, "logs")+" ADD COLUMN "+LogQueryAttributesColumn+" LONGTEXT GENERATED ALWAYS AS ("+LogQueryAttributesExpression+") STORED"); err != nil {
 			return err
@@ -63,7 +63,7 @@ func InitializeLogQueryAttributes(ctx context.Context, db *sql.DB, prefix string
 			return err
 		}
 		if !ready {
-			return fmt.Errorf("log query attributes column read-back failed")
+			return errors.NewInternalf(errors.CodeInternal, "log query attributes column read-back failed")
 		}
 		return nil
 	})
