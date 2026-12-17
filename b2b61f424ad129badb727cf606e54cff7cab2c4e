@@ -1,0 +1,24 @@
+pkg/modules/aivision/pilot_dashboard.go
+  s_562b9525543a96::t_c8f50d695d27b2 11-12,23,45,58,68
+pkg/modules/aivision/native.go
+  s_562b9525543a96::t_c8f50d695d27b2 362,381,386,686,1616,1795
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "b2b61f424ad129badb727cf606e54cff7cab2c4e",
+  "prompts": {},
+  "sessions": {
+    "s_562b9525543a96": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27d25-4d5e-76b2-b2ae-f7cde4f0cf6e",
+        "model": "auto/gpt-6.3-astra"
+      },
+      "human_author": "laochou.sc <laochou.sc@digital-engine.com>"
+    }
+  },
+  "trace_turns": {
+    "t_c8f50d695d27b2": 1
+  }
+}
