@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/SigNoz/signoz/pkg/errors"
+	"github.com/SigNoz/signoz/pkg/ingest"
 	"github.com/SigNoz/signoz/pkg/querier"
 	qbtypes "github.com/SigNoz/signoz/pkg/types/querybuildertypes/querybuildertypesv5"
 )
@@ -124,6 +125,10 @@ var nativeOutlineAttribute = traceOutlineFields(
 		"gen_ai.conversation.id", "session.id",
 		"gen_ai.tool.name",
 		"gen_ai.tool.call.name", "agentic.tool.type", "agentic.tool.raw_name",
+		"gen_ai.tool.namespace", "gen_ai.tool.call.id",
+		"gen_ai.skill.name", "agentic.skill.name",
+		"mcp.server_id", "mcp.tool_name", "gen_ai.mcp.server.name", "mcp.server.name",
+		"pilot.tool.outcome", "pilot.mcp.source", "error.type",
 		"aivision.otlp.scope.name", "aivision.otlp.scope.version",
 		"powercontext.operation", "powercontext.context.status",
 	}, []string{"langfuse.environment", "deployment.environment.name", "deployment.environment"}, []string{
@@ -139,6 +144,7 @@ var nativeOutlineAttribute = traceOutlineFields(
 		"gen_ai.usage.input_cached_tokens", "gen_ai.usage.cache_read_input_tokens",
 		"gen_ai.usage.cache_write.input_tokens", "gen_ai.usage.cache_creation_input_tokens",
 		"gen_ai.usage.reasoning.output_tokens", "gen_ai.usage.output_reasoning_tokens",
+		"gen_ai.usage.reasoning_tokens", "gen_ai.usage.reasoning_output_tokens",
 		"gen_ai.usage.input_cost", "gen_ai.usage.output_cost", "gen_ai.usage.total_cost",
 		"llm.token_count.prompt", "llm.token_count.completion", "llm.token_count.total",
 		"llm.token_count.prompt_details.cache_read", "llm.token_count.prompt_details.cache_write",
@@ -768,17 +774,7 @@ FROM ` + store.logsTable() + ` WHERE ` + whereSQL
 		if err != nil {
 			return dashboardResponse{}, err
 		}
-		query := `SELECT
-(COUNT(*) OVER ()) AS event_total,
-(timestamp DIV 1000000) AS time,
-` + event + ` AS event,
-` + pilotModelDurationSQL(store.logsTable(), pilotRequestEvents, logOptionalNumberAttributeSQL("duration_ms"), logNumberAttributeSQL("duration_ms")) + ` AS cost_ms,
-COALESCE(NULLIF(` + logTextAttributeSQL("model") + `, ''), NULLIF(` + logTextAttributeSQL("gen_ai.request.model") + `, ''), '') AS model,
-` + logNumberAttributeSQL("input_token_count") + ` AS input_tokens,
-` + logNumberAttributeSQL("cached_token_count") + ` AS cache_read_tokens,
-` + logOptionalNumberAttributeSQL("cache_creation_tokens") + ` AS cache_creation_tokens,
-` + logNumberAttributeSQL("output_token_count") + ` AS output_tokens
-FROM ` + store.logsTable() + ` WHERE ` + whereSQL + tail
+		query := codexEventStreamSQL(store.logsTable(), event, whereSQL) + tail
 		rows, err := store.queryRows(ctx, query, queryArgs...)
 		if err != nil {
 			return dashboardResponse{}, err
@@ -903,6 +899,20 @@ FROM ` + store.tracesTable() + ` WHERE ` + whereSQL
 		}
 		return dashboardResponse{}, fmt.Errorf("unsupported queryKey %q", request.QueryKey)
 	}
+}
+
+func codexEventStreamSQL(table, event, where string) string {
+	return `SELECT
+(COUNT(*) OVER ()) AS event_total,
+(timestamp DIV 1000000) AS time,
+` + event + ` AS event,
+` + pilotModelDurationSQL(table, pilotRequestEvents, logOptionalNumberAttributeSQL("duration_ms"), logNumberAttributeSQL("duration_ms")) + ` AS cost_ms,
+COALESCE(NULLIF(` + logTextAttributeSQL("model") + `, ''), NULLIF(` + logTextAttributeSQL("gen_ai.request.model") + `, ''), '') AS model,
+` + logOptionalNumberAttributeSQL("input_token_count") + ` AS input_tokens,
+` + logOptionalNumberAttributeSQL("cached_token_count") + ` AS cache_read_tokens,
+` + logOptionalNumberAttributeSQL("cache_creation_tokens") + ` AS cache_creation_tokens,
+` + logOptionalNumberAttributeSQL("output_token_count") + ` AS output_tokens
+FROM ` + table + ` WHERE ` + where
 }
 
 func dashboardWhere(orgID string, request dashboardRequest) (string, []any, error) {
@@ -1962,7 +1972,7 @@ func dashboardLimit(params map[string]any, maxLimit int) int {
 }
 
 func logTextAttributeSQL(key string) string {
-	return `JSON_UNQUOTE(JSON_EXTRACT(attributes, '$."` + key + `"'))`
+	return `JSON_UNQUOTE(JSON_EXTRACT(` + ingest.LogQueryAttributesColumn + `, '$."` + key + `"'))`
 }
 
 func logNumberAttributeSQL(key string) string {

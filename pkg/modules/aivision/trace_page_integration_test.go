@@ -26,9 +26,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// This test executes the production handler and SQL against OceanBase. It only
-// creates, writes and drops its own uniquely named copy of the traces table.
-// Run with SIGNOZ_TEST_OCEANBASE_DSN pointing to a schema with signoz_traces.
+func createTraceQueryTables(t *testing.T, db *sql.DB, prefix string) string {
+	t.Helper()
+	for _, suffix := range []string{"traces", "logs"} {
+		table := "`" + prefix + "_" + suffix + "`"
+		_, err := db.Exec("CREATE TABLE " + table + " LIKE `signoz_" + suffix + "`")
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_, err := db.Exec("DROP TABLE " + table)
+			require.NoError(t, err)
+		})
+	}
+	return "`" + prefix + "_traces`"
+}
+
 // Optionally set SIGNOZ_TEST_AIVISION_BACKEND and SIGNOZ_TEST_NATIVE_PYTHON to
 // compare the same fixtures with AI Vision's NativeTraceWindow implementation.
 func TestOceanBaseNativeTracePage(t *testing.T) {
@@ -41,13 +52,7 @@ func TestOceanBaseNativeTracePage(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	prefix := "sn_page_" + strings.ReplaceAll(valuer.GenerateUUID().StringValue(), "-", "")[:12]
-	table := "`" + prefix + "_traces`"
-	_, err = db.ExecContext(ctx, "CREATE TABLE "+table+" LIKE `signoz_traces`")
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		_, err := db.ExecContext(context.Background(), "DROP TABLE "+table)
-		require.NoError(t, err)
-	})
+	table := createTraceQueryTables(t, db, prefix)
 	cfg := telemetrystore.NewConfigFactory().New().(telemetrystore.Config)
 	cfg.Provider = "oceanbase"
 	cfg.OceanBase.DSN = dsn
@@ -123,7 +128,6 @@ func TestOceanBaseNativeTracePage(t *testing.T) {
 			require.IsType(t, "", revision)
 			require.NotEmpty(t, revision)
 			require.Equal(t, outline.Spans[i]["source_row_revision"], revision)
-			delete(span, "source_row_revision")
 		}
 		require.Equal(t, ordinary.Spans, preview.Spans)
 		require.Equal(t, "small preview body", preview.Spans[0]["attributes"].(map[string]any)["langfuse.observation.input"])

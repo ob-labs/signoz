@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/SigNoz/signoz/pkg/ingest"
 )
 
 const (
@@ -122,7 +124,7 @@ var eventFieldOrder = []string{
 
 func eventFieldDefinitions() map[string]eventFieldDefinition {
 	attributeText := func(key string) string {
-		return `JSON_UNQUOTE(JSON_EXTRACT(attributes, '$."` + key + `"'))`
+		return `JSON_UNQUOTE(JSON_EXTRACT(` + ingest.LogQueryAttributesColumn + `, '$."` + key + `"'))`
 	}
 	resourceText := func(key string) string {
 		return `JSON_UNQUOTE(JSON_EXTRACT(resource_attributes, '$."` + key + `"'))`

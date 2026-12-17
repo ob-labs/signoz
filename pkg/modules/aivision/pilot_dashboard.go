@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/SigNoz/signoz/pkg/errors"
+	"github.com/SigNoz/signoz/pkg/ingest"
 )
 
 func pilotLogSQL() string {
@@ -25,12 +26,17 @@ func (store *oceanBaseStore) pilotStatusProjection(source string) string {
 		return `NULLIF(JSON_UNQUOTE(JSON_EXTRACT(` + table + `.` + field + `, '$."` + key + `"')), '')`
 	}
 	attrs := func(key string) string { return text(source, "attributes", key) }
-	log := func(key string) string { return text("evidence", "attributes", key) }
+	log := func(key string) string { return text("evidence", ingest.LogQueryAttributesColumn, key) }
 	status := `CASE WHEN ` + source + `.status_code = 0 AND ` +
 		text(source, "resource_attributes", "service.namespace") + ` = 'loongsuite-pilot' AND ` +
 		source + `.session_id <> '' AND ` + source + `.span_id <> '' AND ` + source + `.trace_id <> '' AND ` +
 		attrs("gen_ai.tool.call.id") + ` IS NOT NULL THEN COALESCE((
-		SELECT CASE WHEN COUNT(*) = 1 THEN MAX(CASE ` + log("pilot.tool.outcome") + ` WHEN 'ok' THEN 1 WHEN 'error' THEN 2 END) END
+		SELECT CASE WHEN COUNT(*) = 1 THEN MAX(CASE ` + log("pilot.tool.outcome") + `
+			WHEN 'ok' THEN 1
+			WHEN 'error' THEN 2
+			WHEN 'cancelled' THEN 2
+			WHEN 'blocked' THEN 2
+		END) END
 		FROM ` + store.logsTable() + ` AS evidence WHERE evidence.org_id = ` + source + `.org_id
 		AND evidence.trace_id = ` + source + `.trace_id AND evidence.span_id = ` + source + `.span_id
 		AND evidence.space_id = ` + source + `.space_id AND evidence.user_id = ` + source + `.user_id
@@ -92,9 +98,8 @@ const (
 // lookup; never pair records across subject, project scope, or session.
 func pilotModelDurationSQL(table, countedEvents, measured, legacy string) string {
 	attr := func(qualifier, key string) string {
-		a := qualifier + `.attributes`
-		return `NULLIF(COALESCE(JSON_UNQUOTE(JSON_EXTRACT(` + a + `, '$."` + key + `"')), ` +
-			`JSON_UNQUOTE(JSON_EXTRACT(JSON_UNQUOTE(JSON_EXTRACT(` + a + `, '$."pilot.raw_event"')), '$."` + key + `"'))), '')`
+		a := qualifier + `.` + ingest.LogQueryAttributesColumn
+		return `NULLIF(JSON_UNQUOTE(JSON_EXTRACT(` + a + `, '$."` + key + `"')), '')`
 	}
 	pairRequest, outerRequest := attr("pilot_pair", "gen_ai.request.id"), attr(table, "gen_ai.request.id")
 	pairStep, outerStep := attr("pilot_pair", "gen_ai.step.id"), attr(table, "gen_ai.step.id")
@@ -112,7 +117,7 @@ func pilotModelDurationSQL(table, countedEvents, measured, legacy string) string
 		AND COUNT(CASE WHEN ` + source + ` IN ` + pilotResponseEvents + ` THEN 1 END) = 1
 		AND ` + end + ` > ` + start + ` THEN (` + end + ` - ` + start + `) / 1000000.0 END
 		FROM ` + table + ` AS pilot_pair
-		WHERE NULLIF(JSON_UNQUOTE(JSON_EXTRACT(` + table + `.attributes, '$."duration_ms"')), '') IS NULL
+		WHERE NULLIF(JSON_UNQUOTE(JSON_EXTRACT(` + table + `.` + ingest.LogQueryAttributesColumn + `, '$."duration_ms"')), '') IS NULL
 		AND pilot_pair.org_id = ` + table + `.org_id
 		AND pilot_pair.space_id = ` + table + `.space_id AND pilot_pair.trace_id = ` + table + `.trace_id
 		AND pilot_pair.user_id = ` + table + `.user_id AND pilot_pair.agent_product = ` + table + `.agent_product
@@ -161,13 +166,11 @@ func (store *oceanBaseStore) applyPilotActiveTime(ctx context.Context, org strin
 	if limit < 2 {
 		return nil
 	}
-	// Nested JSON_EXTRACT over the raw event text is evaluated in Go: seekdb
-	// rejects the combined SQL expression with 5874 invalid datatype on wider
-	// scans. The LIKE prefilter is a plain substring match; exact boundary and
-	// raw-event fallback parsing stays in pilotBoundaryRows.
-	query := `SELECT user_id, session_id, timestamp AS event_ns, attributes
+	// Boundary rows are matched on the compact stored attributes column so a
+	// wide time window never parses the raw event payload.
+	query := `SELECT user_id, session_id, timestamp AS event_ns, ` + ingest.LogQueryAttributesColumn + ` AS attributes
 FROM ` + store.logsTable() + ` WHERE ` + where + ` AND ` + pilotLogSQL() +
-		` AND (attributes LIKE '%gen_ai.turn.start%' OR attributes LIKE '%gen_ai.turn.end%') LIMIT ?`
+		` AND (` + ingest.LogQueryAttributesColumn + ` LIKE '%gen_ai.turn.start%' OR ` + ingest.LogQueryAttributesColumn + ` LIKE '%gen_ai.turn.end%') LIMIT ?`
 	candidates, err := store.queryRows(ctx, query, append(args, limit)...)
 	if err != nil {
 		return err
@@ -190,18 +193,7 @@ func pilotBoundaryRows(rows []map[string]any) []map[string]any {
 		if !ok {
 			continue
 		}
-		raw := pilotRawEventAttributes(attrs["pilot.raw_event"])
-		// Earlier Pilot ingress versions kept the boundary only in the original
-		// event JSON. Read both forms without rewriting stored events.
-		attribute := func(key string) string {
-			if value := pilotAttributeText(attrs[key]); value != "" {
-				return value
-			}
-			if raw == nil {
-				return ""
-			}
-			return pilotAttributeText(raw[key])
-		}
+		attribute := func(key string) string { return pilotAttributeText(attrs[key]) }
 		begin, finish := attribute("gen_ai.turn.start"), attribute("gen_ai.turn.end")
 		if begin != "true" && finish != "true" {
 			continue
@@ -218,20 +210,6 @@ func pilotBoundaryRows(rows []map[string]any) []map[string]any {
 		})
 	}
 	return boundaries
-}
-
-func pilotRawEventAttributes(value any) map[string]any {
-	text, ok := value.(string)
-	if !ok || strings.TrimSpace(text) == "" {
-		return nil
-	}
-	decoder := json.NewDecoder(strings.NewReader(text))
-	decoder.UseNumber()
-	var decoded map[string]any
-	if err := decoder.Decode(&decoded); err != nil {
-		return nil
-	}
-	return decoded
 }
 
 func pilotAttributeText(value any) string {

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SigNoz/signoz/pkg/ingest"
 	"github.com/SigNoz/signoz/pkg/valuer"
 	"github.com/stretchr/testify/require"
 )
@@ -27,7 +28,8 @@ func TestOceanBaseCodexModelTokenTimeseries(t *testing.T) {
 	_, err = db.ExecContext(ctx, `CREATE TABLE `+table+` (
   org_id VARCHAR(32), space_id VARCHAR(32), user_id VARCHAR(32), agent_product VARCHAR(32),
   timestamp BIGINT UNSIGNED, log_id VARCHAR(64) PRIMARY KEY, trace_id VARCHAR(32) NOT NULL,
-  span_id VARCHAR(16) NOT NULL, event_name VARCHAR(64), attributes LONGTEXT NOT NULL
+  span_id VARCHAR(16) NOT NULL, event_name VARCHAR(64), attributes LONGTEXT NOT NULL,
+  `+ingest.LogQueryAttributesColumn+` LONGTEXT GENERATED ALWAYS AS (`+ingest.LogQueryAttributesExpression+`) STORED
 )`)
 	require.NoError(t, err)
 	t.Cleanup(func() {
@@ -59,7 +61,9 @@ func TestOceanBaseCodexModelTokenTimeseries(t *testing.T) {
 		{0, "ignore-uncompleted", "trace-7", "span-7", completion, `{"event.kind":"response.delta","model":"fixture-model","input_token_count":9999,"output_token_count":9999}`},
 	}
 	insert := func(org, space, user, product string, offset time.Duration, logID, traceID, spanID, event, attrs string) {
-		_, err := db.ExecContext(ctx, `INSERT INTO `+table+` VALUES (?,?,?,?,?,?,?,?,?,?)`,
+		_, err := db.ExecContext(ctx, `INSERT INTO `+table+`
+  (org_id, space_id, user_id, agent_product, timestamp, log_id, trace_id, span_id, event_name, attributes)
+  VALUES (?,?,?,?,?,?,?,?,?,?)`,
 			org, space, user, product, from.Add(offset).UnixNano(), logID, traceID, spanID, event, attrs)
 		require.NoError(t, err)
 	}

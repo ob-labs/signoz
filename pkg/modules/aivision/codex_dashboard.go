@@ -222,7 +222,7 @@ ORDER BY timestamp DESC LIMIT ?`
 ` + toolName + ` AS tool_name,
 COUNT(*) AS invocation_count,
 COALESCE(AVG(` + logOptionalNumberAttributeSQL("duration_ms") + `), 0) AS avg_duration_ms,
-COALESCE(AVG(` + logOptionalNumberAttributeSQL("tool_result_size_bytes") + `), 0) AS avg_result_size
+AVG(` + logOptionalNumberAttributeSQL("tool_result_size_bytes") + `) AS avg_result_size
 FROM ` + table + ` WHERE ` + where + ` AND ` + toolResult + `
 GROUP BY tool_name ORDER BY invocation_count DESC`
 		statement.Args = cloneDashboardArgs(args)
@@ -421,7 +421,7 @@ func timeSeriesColumns(columns ...dashboardColumn) []dashboardColumn {
 }
 
 func codexStringAttributeSQL(key string) string {
-	return `COALESCE(NULLIF(` + logTextAttributeSQL(key) + `, ''), '')`
+	return `NULLIF(` + logTextAttributeSQL(key) + `, '')`
 }
 
 func logOptionalNumberAttributeSQL(key string) string {

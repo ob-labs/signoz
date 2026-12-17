@@ -8,8 +8,21 @@ import (
 
 func TestPilotDurationPairingSkipsMeasuredRows(t *testing.T) {
 	query := pilotModelDurationSQL("logs", pilotRequestEvents, logOptionalNumberAttributeSQL("duration_ms"), "0")
-	if !strings.Contains(query, `WHERE NULLIF(JSON_UNQUOTE(JSON_EXTRACT(logs.attributes, '$."duration_ms"')), '') IS NULL`) {
+	if !strings.Contains(query, `WHERE NULLIF(JSON_UNQUOTE(JSON_EXTRACT(logs.query_attributes_v1, '$."duration_ms"')), '') IS NULL`) {
 		t.Fatal("duration lookup must exclude measured requests before pairing")
+	}
+	if strings.Contains(query, "pilot.raw_event") || strings.Contains(query, "JSON_EXTRACT(JSON_UNQUOTE(JSON_EXTRACT") {
+		t.Fatal("duration lookup must read normalized attributes without nested JSON parsing")
+	}
+}
+
+func TestPilotStatusProjectionMapsCancelledAndBlockedOutcomes(t *testing.T) {
+	store := &oceanBaseStore{cfg: config{TablePrefix: "verify"}}
+	projection := store.pilotStatusProjection("trace_span")
+	for _, outcome := range []string{"WHEN 'ok' THEN 1", "WHEN 'error' THEN 2", "WHEN 'cancelled' THEN 2", "WHEN 'blocked' THEN 2"} {
+		if !strings.Contains(projection, outcome) {
+			t.Fatalf("projection is missing %q: %s", outcome, projection)
+		}
 	}
 }
 
@@ -58,14 +71,14 @@ func TestPilotBoundaryRows(t *testing.T) {
 				"pilot.event.name":  "other",
 				"gen_ai.turn.id":    "turn-1",
 				"gen_ai.turn.start": "true",
-				"pilot.raw_event":   `{"gen_ai.turn.id":"raw-turn","gen_ai.turn.start":"true"}`,
 			},
 		},
 		{
 			"user_id": "u1", "session_id": "s1", "event_ns": int64(200),
 			"attributes": map[string]any{
 				"pilot.event.name": "tool.call",
-				"pilot.raw_event":  `{"gen_ai.turn.id":"turn-1","gen_ai.turn.end":"true"}`,
+				"gen_ai.turn.id":   "turn-1",
+				"gen_ai.turn.end":  "true",
 			},
 		},
 		{
@@ -85,9 +98,9 @@ func TestPilotBoundaryRows(t *testing.T) {
 		t.Fatalf("top-level boundary = %#v", got[0])
 	}
 	if got[1]["turn_id"] != "turn-1" || got[1]["turn_end"] != "true" || got[1]["turn_start"] != "" || got[1]["lifecycle"] != int64(0) {
-		t.Fatalf("raw-event boundary = %#v", got[1])
+		t.Fatalf("end boundary = %#v", got[1])
 	}
 	if got[1]["event_ns"] != int64(200) || got[1]["user_id"] != "u1" || got[1]["session_id"] != "s1" {
-		t.Fatalf("raw-event identity = %#v", got[1])
+		t.Fatalf("boundary identity = %#v", got[1])
 	}
 }

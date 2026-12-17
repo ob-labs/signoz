@@ -230,7 +230,7 @@ func TestTelemetryDashboardReasoningBucketStaysUnreported(t *testing.T) {
 	store := &oceanBaseStore{cfg: config{TablePrefix: "verify", MaxLimit: 100}}
 	// Optional bucket: only reported rows are summed and an unreported group
 	// stays NULL instead of being coalesced into a measured zero.
-	reported := `SUM(COALESCE(CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(attributes, '$."agentic.usage.reasoning_tokens"')), '') AS DECIMAL(38,9)), CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(attributes, '$."gen_ai.usage.reasoning_tokens"')), '') AS DECIMAL(38,9)), CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(attributes, '$."gen_ai.usage.output_reasoning_tokens"')), '') AS DECIMAL(38,9)), CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(attributes, '$."gen_ai.usage.reasoning.output_tokens"')), '') AS DECIMAL(38,9)))) AS reasoning_tokens`
+	reported := `SUM(COALESCE(CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(query_attributes_v1, '$."agentic.usage.reasoning_tokens"')), '') AS DECIMAL(38,9)), CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(query_attributes_v1, '$."gen_ai.usage.reasoning_tokens"')), '') AS DECIMAL(38,9)), CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(query_attributes_v1, '$."gen_ai.usage.output_reasoning_tokens"')), '') AS DECIMAL(38,9)), CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(query_attributes_v1, '$."gen_ai.usage.reasoning.output_tokens"')), '') AS DECIMAL(38,9)), CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(query_attributes_v1, '$."gen_ai.usage.reasoning_output_tokens"')), '') AS DECIMAL(38,9)))) AS reasoning_tokens`
 	for _, queryKey := range []string{"common.dashboard.summary", "common.tokens.timeseries", "common.models.summary"} {
 		t.Run(queryKey, func(t *testing.T) {
 			statement, handled, err := buildTelemetryDashboardStatement(

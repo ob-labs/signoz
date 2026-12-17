@@ -105,7 +105,7 @@ var telemetryDashboardProfiles = []telemetryDashboardProfile{
 		inputTokenKeys:     []string{"gen_ai.usage.input_tokens", "input_tokens", "input_token_count"},
 		outputTokenKeys:    []string{"gen_ai.usage.output_tokens", "output_tokens", "output_token_count"},
 		cacheReadTokenKeys: []string{"agentic.usage.cache_read_tokens", "cache_read_tokens", "cached_token_count"},
-		reasoningTokenKeys: []string{"agentic.usage.reasoning_tokens", "gen_ai.usage.reasoning_tokens", "gen_ai.usage.output_reasoning_tokens", "gen_ai.usage.reasoning.output_tokens"},
+		reasoningTokenKeys: []string{"agentic.usage.reasoning_tokens", "gen_ai.usage.reasoning_tokens", "gen_ai.usage.output_reasoning_tokens", "gen_ai.usage.reasoning.output_tokens", "gen_ai.usage.reasoning_output_tokens"},
 		serviceKeys:        []string{"service.name"},
 		toolNameKeys:       []string{"agentic.tool.name", "tool_name"},
 		toolDecisionKeys:   []string{"agentic.tool.decision", "decision"},
@@ -190,6 +190,13 @@ func buildTelemetryDashboardStatement(store *oceanBaseStore, request dashboardRe
 	// the same rule AI Vision applies to optional usage fields.
 	reasoningTokens := telemetryOptionalNumberSQL(profile.reasoningTokenKeys...)
 	reasoningTotal := telemetryOptionalSumSQL(reasoningTokens)
+	eventInputTokens := telemetryOptionalNumberSQL(profile.inputTokenKeys...)
+	eventOutputTokens := telemetryOptionalNumberSQL(profile.outputTokenKeys...)
+	eventCacheReadTokens := telemetryOptionalNumberSQL(profile.cacheReadTokenKeys...)
+	eventCacheCreationTokens := telemetryOptionalNumberSQL(profile.cacheCreationTokenKeys...)
+	if len(profile.cacheCreationTokenKeys) == 0 {
+		eventCacheCreationTokens = logOptionalNumberAttributeSQL("cache_creation_tokens")
+	}
 	duration := telemetryNumberSQL("duration_ms", "gen_ai.duration_ms")
 	modelDuration := pilotModelDurationSQL(table, pilotResponseEvents, logOptionalNumberAttributeSQL("duration_ms"), duration)
 	apiCondition := telemetryEventCondition(eventName, profile.apiEvent, profile.apiBody)
@@ -229,10 +236,10 @@ FROM ` + table + ` WHERE ` + where
 ` + event + ` AS event,
 ` + modelDuration + ` AS cost_ms,
 ` + model + ` AS model,
-` + inputTokens + ` AS input_tokens,
-` + cacheReadTokens + ` AS cache_read_tokens,
-` + cacheCreationTokens + ` AS cache_creation_tokens,
-` + outputTokens + ` AS output_tokens,
+` + eventInputTokens + ` AS input_tokens,
+` + eventCacheReadTokens + ` AS cache_read_tokens,
+` + eventCacheCreationTokens + ` AS cache_creation_tokens,
+` + eventOutputTokens + ` AS output_tokens,
 ` + reasoningTokens + ` AS reasoning_tokens
 FROM ` + table + ` WHERE ` + where + tail
 		statement.Args = pageArgs
@@ -466,7 +473,7 @@ FROM ` + table + ` WHERE ` + where + ` AND ` + apiCondition
 ` + toolType + ` AS tool_type,
 COUNT(*) AS invocation_count,
 COALESCE(AVG(NULLIF(` + duration + `, 0)), 0) AS avg_duration_ms,
-COALESCE(AVG(NULLIF(` + telemetryNumberSQL("tool_result_size_bytes", "result_size_bytes") + `, 0)), 0) AS avg_result_size
+AVG(` + telemetryOptionalNumberSQL("tool_result_size_bytes", "result_size_bytes") + `) AS avg_result_size
 FROM ` + table + ` WHERE ` + where + ` AND ` + toolResultCondition + `
 GROUP BY tool_name, tool_type ORDER BY invocation_count DESC`
 		statement.Args = cloneDashboardArgs(args)
@@ -501,7 +508,7 @@ GROUP BY tool_name, tool_type ORDER BY invocation_count DESC`
 ` + sessionID + ` AS session_id,
 ` + toolName + ` AS tool,
 ` + duration + ` AS cost_ms,
-` + telemetryNumberSQL("tool_result_size_bytes", "result_size_bytes") + ` AS size,
+` + telemetryOptionalNumberSQL("tool_result_size_bytes", "result_size_bytes") + ` AS size,
 ` + toolDecision + ` AS decision,
 ` + toolType + ` AS tool_type,
 ` + telemetryResourceTextSQL("host.arch") + ` AS host_arch,

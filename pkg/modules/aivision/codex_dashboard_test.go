@@ -133,6 +133,62 @@ func TestCodexDashboardListLimitIsBounded(t *testing.T) {
 	}
 }
 
+func TestCodexDashboardPreservesMissingValues(t *testing.T) {
+	store := &oceanBaseStore{cfg: config{TablePrefix: "verify", MaxLimit: 100}}
+	for _, tc := range []struct {
+		key    string
+		need   []string
+		reject []string
+	}{
+		{
+			key:    "codex.models.api_detail",
+			need:   []string{`NULLIF(JSON_UNQUOTE(JSON_EXTRACT(query_attributes_v1, '$."http.response.status_code"')), '') AS status_code`},
+			reject: []string{`COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(query_attributes_v1, '$."http.response.status_code"')), ''), '') AS status_code`},
+		},
+		{
+			key:    "codex.tools.summary",
+			need:   []string{`AVG(CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(query_attributes_v1, '$."tool_result_size_bytes"')), '') AS DECIMAL(38,9))) AS avg_result_size`},
+			reject: []string{`COALESCE(AVG(CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(query_attributes_v1, '$."tool_result_size_bytes"')), '') AS DECIMAL(38,9))), 0) AS avg_result_size`},
+		},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			statement, handled, err := buildCodexDashboardStatement(store, dashboardRequest{QueryKey: tc.key}, "org_id = ?", []any{"default"})
+			if err != nil || !handled {
+				t.Fatalf("handled=%v err=%v", handled, err)
+			}
+			for _, want := range tc.need {
+				if !strings.Contains(statement.SQL, want) {
+					t.Fatalf("SQL missing %q: %s", want, statement.SQL)
+				}
+			}
+			for _, reject := range tc.reject {
+				if strings.Contains(statement.SQL, reject) {
+					t.Fatalf("SQL unexpectedly contains %q: %s", reject, statement.SQL)
+				}
+			}
+		})
+	}
+	eventStream := codexEventStreamSQL("verify_logs", "event", "org_id = ?")
+	for _, want := range []string{
+		`CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(query_attributes_v1, '$."input_token_count"')), '') AS DECIMAL(38,9)) AS input_tokens`,
+		`CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(query_attributes_v1, '$."cached_token_count"')), '') AS DECIMAL(38,9)) AS cache_read_tokens`,
+		`CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(query_attributes_v1, '$."output_token_count"')), '') AS DECIMAL(38,9)) AS output_tokens`,
+	} {
+		if !strings.Contains(eventStream, want) {
+			t.Fatalf("event stream SQL missing %q: %s", want, eventStream)
+		}
+	}
+	for _, reject := range []string{
+		`COALESCE(CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(query_attributes_v1, '$."input_token_count"')), '') AS DECIMAL(38,9)), 0) AS input_tokens`,
+		`COALESCE(CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(query_attributes_v1, '$."cached_token_count"')), '') AS DECIMAL(38,9)), 0) AS cache_read_tokens`,
+		`COALESCE(CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(query_attributes_v1, '$."output_token_count"')), '') AS DECIMAL(38,9)), 0) AS output_tokens`,
+	} {
+		if strings.Contains(eventStream, reject) {
+			t.Fatalf("event stream SQL unexpectedly coalesces missing tokens: %s", eventStream)
+		}
+	}
+}
+
 func containsArgument(args []any, want any) bool {
 	for _, value := range args {
 		if reflect.DeepEqual(value, want) {
