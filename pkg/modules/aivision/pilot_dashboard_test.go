@@ -53,6 +53,29 @@ func TestPilotAgentInstancePrefersResourceAttribute(t *testing.T) {
 	}
 }
 
+func TestPilotPairingRequiresUniqueCounterpart(t *testing.T) {
+	unique := pilotCompanionUniqueSQL("logs")
+	for _, want := range []string{
+		`pilot_pair.log_id = logs.log_id`,
+		`NOT EXISTS`,
+		`pilot_peer.log_id <> logs.log_id`,
+		pilotRequestEvents,
+		pilotResponseEvents,
+	} {
+		if !strings.Contains(unique, want) {
+			t.Fatalf("unique companion guard is missing %q: %s", want, unique)
+		}
+	}
+	for name, query := range map[string]string{
+		"duration": pilotModelDurationSQL("logs", pilotRequestEvents, logOptionalNumberAttributeSQL("duration_ms"), "0"),
+		"status":   pilotRequestStatusSQL("logs"),
+	} {
+		if !strings.Contains(query, unique) {
+			t.Fatalf("%s lookup does not require a unique counterpart: %s", name, query)
+		}
+	}
+}
+
 func TestPilotStatusProjectionMapsCancelledAndBlockedOutcomes(t *testing.T) {
 	store := &oceanBaseStore{cfg: config{TablePrefix: "verify"}}
 	projection := store.pilotStatusProjection("trace_span")

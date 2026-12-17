@@ -273,6 +273,7 @@ func TestOceanBaseCodexPilotRequestResponsePairing(t *testing.T) {
 		name          string
 		resource      string
 		request       string
+		requests      []string
 		responses     []responseFixture
 		wantCost      *float64
 		wantStatus    *string
@@ -296,6 +297,12 @@ func TestOceanBaseCodexPilotRequestResponsePairing(t *testing.T) {
 			request:   `{"pilot.event.name":"llm.request","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1","http.response.status_code":418}`,
 			responses: []responseFixture{{400 * time.Millisecond, "", `{"pilot.event.name":"llm.response","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1","http.response.status_code":503}`}},
 			wantCost:  floatPtr(400), wantStatus: stringPtr("418"), wantErrors: 1, wantServerErr: 0,
+		},
+		{
+			name:      "explicit-request-200",
+			request:   `{"pilot.event.name":"llm.request","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1","http.response.status_code":200}`,
+			responses: []responseFixture{{400 * time.Millisecond, "", `{"pilot.event.name":"llm.response","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1","http.response.status_code":503}`}},
+			wantCost:  floatPtr(400), wantStatus: stringPtr("200"), wantErrors: 0, wantServerErr: 0,
 		},
 		{
 			name:      "legacy-agent-conflict",
@@ -346,6 +353,16 @@ func TestOceanBaseCodexPilotRequestResponsePairing(t *testing.T) {
 				{500 * time.Millisecond, "", `{"pilot.event.name":"llm.response","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1","http.response.status_code":504}`},
 			},
 		},
+		{
+			name: "ambiguous-request-retries",
+			requests: []string{
+				`{"pilot.event.name":"llm.request","gen_ai.step.id":"step-1","gen_ai.request.id":"req-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1"}`,
+				`{"pilot.event.name":"llm.request","gen_ai.step.id":"step-1","gen_ai.request.id":"req-2","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1"}`,
+			},
+			responses: []responseFixture{
+				{400 * time.Millisecond, "", `{"pilot.event.name":"llm.response","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1","http.response.status_code":503}`},
+			},
+		},
 	}
 	for i, tc := range cases {
 		start := base.Add(time.Duration(i) * step)
@@ -353,7 +370,13 @@ func TestOceanBaseCodexPilotRequestResponsePairing(t *testing.T) {
 		if resource == "" {
 			resource = instanceResource
 		}
-		insert(start, tc.name, tc.name+"-request", 0, "codex.api_request", resource, tc.request)
+		requests := tc.requests
+		if len(requests) == 0 {
+			requests = []string{tc.request}
+		}
+		for j, request := range requests {
+			insert(start, tc.name, tc.name+"-request-"+strconv.Itoa(j), 0, "codex.api_request", resource, request)
+		}
 		for j, response := range tc.responses {
 			responseResource := response.resource
 			if responseResource == "" {
@@ -386,20 +409,25 @@ func TestOceanBaseCodexPilotRequestResponsePairing(t *testing.T) {
 			}
 
 			details := check("codex.models.api_detail")
-			require.Len(t, details, 1)
-			detail := details[0]
-			require.Equal(t, tc.name, detail["session_id"])
-			if tc.wantCost == nil {
-				require.Nil(t, detail["cost_ms"])
-			} else {
-				cost, err := asFloat64(detail["cost_ms"])
-				require.NoError(t, err)
-				require.Equal(t, *tc.wantCost, cost)
+			wantRequests := len(tc.requests)
+			if wantRequests == 0 {
+				wantRequests = 1
 			}
-			if tc.wantStatus == nil {
-				require.Nil(t, detail["status_code"])
-			} else {
-				require.Equal(t, *tc.wantStatus, optionalNativeText(detail["status_code"]))
+			require.Len(t, details, wantRequests)
+			for _, detail := range details {
+				require.Equal(t, tc.name, detail["session_id"])
+				if tc.wantCost == nil {
+					require.Nil(t, detail["cost_ms"])
+				} else {
+					cost, err := asFloat64(detail["cost_ms"])
+					require.NoError(t, err)
+					require.Equal(t, *tc.wantCost, cost)
+				}
+				if tc.wantStatus == nil {
+					require.Nil(t, detail["status_code"])
+				} else {
+					require.Equal(t, *tc.wantStatus, optionalNativeText(detail["status_code"]))
+				}
 			}
 
 			errorsRows := check("codex.api.errors")
@@ -407,7 +435,7 @@ func TestOceanBaseCodexPilotRequestResponsePairing(t *testing.T) {
 			errorsRow := errorsRows[0]
 			total, err := asInt64(errorsRow["total_requests"])
 			require.NoError(t, err)
-			require.EqualValues(t, 1, total)
+			require.EqualValues(t, wantRequests, total)
 			errorCount, err := asInt64(errorsRow["error_requests"])
 			require.NoError(t, err)
 			require.Equal(t, tc.wantErrors, errorCount)

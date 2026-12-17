@@ -102,32 +102,48 @@ func pilotInstanceAttributeSQL(alias string) string {
 	return `COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(` + alias + `.resource_attributes, '$."` + key + `"')), ''), ` + pilotAttributeSQL(alias, key) + `)`
 }
 
-func pilotPairMatchSQL(table string) string {
-	pair := func(key string) string { return pilotAttributeSQL("pilot_pair", key) }
-	outer := func(key string) string { return pilotAttributeSQL(table, key) }
-	identity := `(` + pair("gen_ai.request.id") + ` = ` + outer("gen_ai.request.id") + ` OR (
-		(` + pair("gen_ai.request.id") + ` IS NULL OR ` + outer("gen_ai.request.id") + ` IS NULL) AND
-		(` + pair("gen_ai.step.id") + ` = ` + outer("gen_ai.step.id") + ` OR (
-			(` + pair("gen_ai.step.id") + ` IS NULL OR ` + outer("gen_ai.step.id") + ` IS NULL) AND
-			` + pair("opencode.message.id") + ` = ` + outer("opencode.message.id") + `
+func pilotIdentityMatchSQL(left, right string) string {
+	leftAttr := func(key string) string { return pilotAttributeSQL(left, key) }
+	rightAttr := func(key string) string { return pilotAttributeSQL(right, key) }
+	identity := `(` + leftAttr("gen_ai.request.id") + ` = ` + rightAttr("gen_ai.request.id") + ` OR (
+		(` + leftAttr("gen_ai.request.id") + ` IS NULL OR ` + rightAttr("gen_ai.request.id") + ` IS NULL) AND
+		(` + leftAttr("gen_ai.step.id") + ` = ` + rightAttr("gen_ai.step.id") + ` OR (
+			(` + leftAttr("gen_ai.step.id") + ` IS NULL OR ` + rightAttr("gen_ai.step.id") + ` IS NULL) AND
+			` + leftAttr("opencode.message.id") + ` = ` + rightAttr("opencode.message.id") + `
 		))
 	))`
-	sameKnown := func(pairValue, outerValue string) string {
-		return `(` + pairValue + ` IS NULL OR ` + outerValue + ` IS NULL OR ` + pairValue + ` = ` + outerValue + `)`
+	sameKnown := func(leftValue, rightValue string) string {
+		return `(` + leftValue + ` IS NULL OR ` + rightValue + ` IS NULL OR ` + leftValue + ` = ` + rightValue + `)`
 	}
 	return strings.Join([]string{
-		`pilot_pair.org_id = ` + table + `.org_id`,
-		`pilot_pair.space_id = ` + table + `.space_id`,
-		`pilot_pair.trace_id = ` + table + `.trace_id`,
-		`pilot_pair.user_id = ` + table + `.user_id`,
-		`pilot_pair.agent_product = ` + table + `.agent_product`,
-		`pilot_pair.session_id = ` + table + `.session_id`,
-		`JSON_EXTRACT(pilot_pair.resource_attributes, '$."aivision.agent.id"') <=> JSON_EXTRACT(` + table + `.resource_attributes, '$."aivision.agent.id"')`,
-		sameKnown(pilotInstanceAttributeSQL("pilot_pair"), pilotInstanceAttributeSQL(table)),
-		sameKnown(pair("gen_ai.turn.id"), outer("gen_ai.turn.id")),
+		left + `.org_id = ` + right + `.org_id`,
+		left + `.space_id = ` + right + `.space_id`,
+		left + `.trace_id = ` + right + `.trace_id`,
+		left + `.user_id = ` + right + `.user_id`,
+		left + `.agent_product = ` + right + `.agent_product`,
+		left + `.session_id = ` + right + `.session_id`,
+		`JSON_EXTRACT(` + left + `.resource_attributes, '$."aivision.agent.id"') <=> JSON_EXTRACT(` + right + `.resource_attributes, '$."aivision.agent.id"')`,
+		sameKnown(pilotInstanceAttributeSQL(left), pilotInstanceAttributeSQL(right)),
+		sameKnown(leftAttr("gen_ai.turn.id"), rightAttr("gen_ai.turn.id")),
 		identity,
 	}, `
         AND `)
+}
+
+func pilotPairMatchSQL(table string) string {
+	return pilotIdentityMatchSQL("pilot_pair", table)
+}
+
+func pilotCompanionUniqueSQL(table string) string {
+	source := pilotAttributeSQL("pilot_pair", "pilot.event.name")
+	peer := pilotAttributeSQL("pilot_peer", "pilot.event.name")
+	return `(pilot_pair.log_id = ` + table + `.log_id OR NOT EXISTS (
+		SELECT 1 FROM ` + table + ` AS pilot_peer
+		WHERE pilot_peer.log_id <> ` + table + `.log_id
+		AND ((` + source + ` IN ` + pilotRequestEvents + ` AND ` + peer + ` IN ` + pilotResponseEvents + `)
+			OR (` + source + ` IN ` + pilotResponseEvents + ` AND ` + peer + ` IN ` + pilotRequestEvents + `))
+		AND ` + pilotIdentityMatchSQL("pilot_pair", "pilot_peer") + `
+	))`
 }
 
 func pilotCompanionSQL(table, additionalWhere string, value func(source, start, end string) string) string {
@@ -139,6 +155,8 @@ func pilotCompanionSQL(table, additionalWhere string, value func(source, start, 
 		where = additionalWhere + `
         AND ` + where
 	}
+	where += `
+        AND ` + pilotCompanionUniqueSQL(table)
 	return `(SELECT CASE WHEN COUNT(CASE WHEN ` + source + ` IN ` + pilotRequestEvents + ` THEN 1 END) = 1
 		AND COUNT(CASE WHEN ` + source + ` IN ` + pilotResponseEvents + ` THEN 1 END) = 1
 		AND ` + end + ` > ` + start + ` THEN ` + value(source, start, end) + ` END
