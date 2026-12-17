@@ -1,0 +1,26 @@
+pkg/ingest/log_query_columns.go
+  s_44442941f48271::t_b767bb859ae223 8-9,22,48,56,66
+pkg/ingest/ingest.go
+  s_44442941f48271::t_b767bb859ae223 133
+pkg/modules/aivision/trace_window_resource_test.go
+  s_44442941f48271::t_b767bb859ae223 73
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "c5ef6a210b5b7e9f152439d61e0900e3e4d44519",
+  "prompts": {},
+  "sessions": {
+    "s_44442941f48271": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a281d2-4cb3-7073-a6df-81631582d19e",
+        "model": "auto/gpt-6.3-astra"
+      },
+      "human_author": "laochou.sc <laochou.sc@digital-engine.com>"
+    }
+  },
+  "trace_turns": {
+    "t_b767bb859ae223": 6
+  }
+}

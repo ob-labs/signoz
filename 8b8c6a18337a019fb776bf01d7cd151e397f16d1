@@ -1,0 +1,50 @@
+pkg/modules/aivision/pilot_dashboard.go
+  s_44442941f48271::t_dce897c16d5120 96-107,110-129,132-137,139,141-150,152,157-167
+  s_44442941f48271::t_68c922fe1d0ed4 168
+pkg/modules/aivision/codex_dashboard.go
+  s_44442941f48271::t_dce897c16d5120 162,165-171,207,365-366
+pkg/modules/aivision/native.go
+  s_44442941f48271::t_dce897c16d5120 1987
+  s_44442941f48271::t_e9903f2763f22a 751,910-918
+  s_44442941f48271::t_01ff1b1a79f9a1 919-921
+pkg/modules/aivision/pilot_dashboard_test.go
+  s_44442941f48271::t_d5c5bc04cc6f2a 19-38
+pkg/modules/aivision/codex_dashboard_integration_test.go
+  s_44442941f48271::t_a885e9f0a2f12d 7,71-73,161,165-193,195-200,202-203,205-206,208-213,215-225,228-264,268-388,398-404
+  s_44442941f48271::t_ed0fca0c103885 132,141,147,152,214
+  s_44442941f48271::t_242bc094823811 163
+  s_44442941f48271::t_420021a7d6632d 32,153,389-397
+  s_44442941f48271::t_71a02cfd391b61 265-267
+  s_44442941f48271::t_d5c5bc04cc6f2a 64,68,128-131,133-140,142-146,148-151,154-160,162,164,194,201,204,207
+pkg/modules/aivision/codex_dashboard_test.go
+  s_44442941f48271::t_0bc1957baed0d8 145
+  s_44442941f48271::t_d5c5bc04cc6f2a 192-238
+  s_44442941f48271::t_4760d6d3567b41 239
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "8b8c6a18337a019fb776bf01d7cd151e397f16d1",
+  "prompts": {},
+  "sessions": {
+    "s_44442941f48271": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a281d2-4cb3-7073-a6df-81631582d19e",
+        "model": "group/keygate-bb43a640f04c8e55"
+      },
+      "human_author": "laochou.sc <laochou.sc@digital-engine.com>"
+    }
+  },
+  "trace_turns": {
+    "t_0bc1957baed0d8": 28,
+    "t_242bc094823811": 28,
+    "t_420021a7d6632d": 28,
+    "t_71a02cfd391b61": 28,
+    "t_a885e9f0a2f12d": 28,
+    "t_d5c5bc04cc6f2a": 28,
+    "t_dce897c16d5120": 28,
+    "t_e9903f2763f22a": 28,
+    "t_ed0fca0c103885": 28
+  }
+}
