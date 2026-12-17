@@ -159,12 +159,16 @@ GROUP BY time, event_name ORDER BY time ASC, event_name ASC`
 		)
 
 	case "codex.api.errors":
-		statusCode := logOptionalNumberAttributeSQL("http.response.status_code")
+		statusCode := `CAST(NULLIF(` + pilotRequestStatusSQL(table) + `, '') AS DECIMAL(38,9))`
 		statement.SQL = `SELECT
 COUNT(*) AS total_requests,
-COALESCE(SUM(CASE WHEN ` + statusCode + ` >= 400 OR LOWER(` + logTextAttributeSQL("success") + `) = 'false' THEN 1 ELSE 0 END), 0) AS error_requests,
-COALESCE(SUM(CASE WHEN ` + statusCode + ` >= 500 THEN 1 ELSE 0 END), 0) AS server_errors
-FROM ` + table + ` WHERE ` + where + ` AND ` + apiRequest
+COALESCE(SUM(CASE WHEN status_code >= 400 OR LOWER(success) = 'false' THEN 1 ELSE 0 END), 0) AS error_requests,
+COALESCE(SUM(CASE WHEN status_code >= 500 THEN 1 ELSE 0 END), 0) AS server_errors
+FROM (
+  SELECT ` + statusCode + ` AS status_code,
+    ` + logTextAttributeSQL("success") + ` AS success
+  FROM ` + table + ` WHERE ` + where + ` AND ` + apiRequest + `
+) api_requests`
 		statement.Args = cloneDashboardArgs(args)
 		statement.Columns = dashboardColumns("total_requests", "error_requests", "server_errors")
 
@@ -200,7 +204,7 @@ GROUP BY time, model ORDER BY time ASC, model ASC`
 ` + model + ` AS model,
 ` + pilotModelDurationSQL(table, pilotRequestEvents, logOptionalNumberAttributeSQL("duration_ms"), logNumberAttributeSQL("duration_ms")) + ` AS cost_ms,
 ` + codexEndpointSQL() + ` AS endpoint,
-` + codexStringAttributeSQL("http.response.status_code") + ` AS status_code,
+` + pilotRequestStatusSQL(table) + ` AS status_code,
 ` + appVersion + ` AS app_version,
 ` + terminalType + ` AS terminal_type
 FROM ` + table + ` WHERE ` + where + ` AND ` + apiRequest + `
@@ -358,8 +362,8 @@ func codexModelTokenTimeseriesSQL(table, where string) string {
 	callIdentity := `timestamp, BINARY trace_id, BINARY span_id, BINARY user_id, BINARY agent_product`
 	return `SELECT
 ` + dashboardBucketSQL() + ` AS time, model,
-COALESCE(SUM(input_tokens), 0) AS input_tokens,
-COALESCE(SUM(output_tokens), 0) AS output_tokens
+SUM(input_tokens) AS input_tokens,
+SUM(output_tokens) AS output_tokens
 FROM (
   SELECT timestamp,
     COALESCE(MAX(CASE WHEN is_request THEN model END), MAX(model), 'unknown') AS model,

@@ -748,15 +748,7 @@ func (store *oceanBaseStore) dashboardQuery(ctx context.Context, orgID string, r
 	response := dashboardResponse{QueryKey: request.QueryKey, Rows: []map[string]any{}, Meta: map[string]any{"from": request.From, "to": request.To}}
 	switch request.QueryKey {
 	case "codex.dashboard.summary":
-		query := `SELECT
-` + logTokenSumSQL("input_token_count") + ` AS input_tokens,
-` + logTokenSumSQL("output_token_count") + ` AS output_tokens,
-` + logTokenSumSQL("cached_token_count") + ` AS cache_read_tokens,
-SUM(` + logOptionalNumberAttributeSQL("cache_creation_tokens") + `) AS cache_creation_tokens,
-COUNT(DISTINCT COALESCE(NULLIF(session_id, ''), NULLIF(` + logTextAttributeSQL("conversation.id") + `, ''))) AS total_sessions,
-COALESCE(SUM(CASE WHEN ` + codexAPIRequestSQL() + ` THEN 1 ELSE 0 END), 0) AS request_count,
-SUM(` + logNumberAttributeSQL("duration_ms") + `) AS active_time_ms, ` + pilotDashboardCoverageSQL() + `
-FROM ` + store.logsTable() + ` WHERE ` + whereSQL
+		query := codexDashboardSummarySQL(store.logsTable(), whereSQL)
 		rows, err := store.queryRows(ctx, query, args...)
 		if err != nil {
 			return dashboardResponse{}, err
@@ -912,6 +904,18 @@ COALESCE(NULLIF(` + logTextAttributeSQL("model") + `, ''), NULLIF(` + logTextAtt
 ` + logOptionalNumberAttributeSQL("cached_token_count") + ` AS cache_read_tokens,
 ` + logOptionalNumberAttributeSQL("cache_creation_tokens") + ` AS cache_creation_tokens,
 ` + logOptionalNumberAttributeSQL("output_token_count") + ` AS output_tokens
+FROM ` + table + ` WHERE ` + where
+}
+
+func codexDashboardSummarySQL(table, where string) string {
+	return `SELECT
+` + logTokenSumSQL("input_token_count") + ` AS input_tokens,
+` + logTokenSumSQL("output_token_count") + ` AS output_tokens,
+` + logTokenSumSQL("cached_token_count") + ` AS cache_read_tokens,
+SUM(` + logOptionalNumberAttributeSQL("cache_creation_tokens") + `) AS cache_creation_tokens,
+COUNT(DISTINCT COALESCE(NULLIF(session_id, ''), NULLIF(` + logTextAttributeSQL("conversation.id") + `, ''))) AS total_sessions,
+COALESCE(SUM(CASE WHEN ` + codexAPIRequestSQL() + ` THEN 1 ELSE 0 END), 0) AS request_count,
+SUM(` + logNumberAttributeSQL("duration_ms") + `) AS active_time_ms, ` + pilotDashboardCoverageSQL() + `
 FROM ` + table + ` WHERE ` + where
 }
 
@@ -1980,7 +1984,7 @@ func logNumberAttributeSQL(key string) string {
 }
 
 func logTokenSumSQL(key string) string {
-	return "SUM(" + logNumberAttributeSQL(key) + ")"
+	return "SUM(" + logOptionalNumberAttributeSQL(key) + ")"
 }
 
 func (store *oceanBaseStore) tracesTable() string {

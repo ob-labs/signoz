@@ -142,7 +142,7 @@ func TestCodexDashboardPreservesMissingValues(t *testing.T) {
 	}{
 		{
 			key:    "codex.models.api_detail",
-			need:   []string{`NULLIF(JSON_UNQUOTE(JSON_EXTRACT(query_attributes_v1, '$."http.response.status_code"')), '') AS status_code`},
+			need:   []string{pilotRequestStatusSQL("`verify_logs`") + ` AS status_code`},
 			reject: []string{`COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(query_attributes_v1, '$."http.response.status_code"')), ''), '') AS status_code`},
 		},
 		{
@@ -186,6 +186,54 @@ func TestCodexDashboardPreservesMissingValues(t *testing.T) {
 		if strings.Contains(eventStream, reject) {
 			t.Fatalf("event stream SQL unexpectedly coalesces missing tokens: %s", eventStream)
 		}
+	}
+}
+
+func TestCodexDashboardReconcilesSplitRequestStatus(t *testing.T) {
+	store := &oceanBaseStore{cfg: config{TablePrefix: "verify", MaxLimit: 100}}
+	status := pilotRequestStatusSQL("`verify_logs`")
+	for _, key := range []string{"codex.models.api_detail", "codex.api.errors"} {
+		t.Run(key, func(t *testing.T) {
+			statement, handled, err := buildCodexDashboardStatement(store, dashboardRequest{QueryKey: key}, "org_id = ?", []any{"default"})
+			if err != nil || !handled {
+				t.Fatalf("handled=%v err=%v", handled, err)
+			}
+			if !strings.Contains(statement.SQL, status) {
+				t.Fatalf("query does not reconcile split response status: %s", statement.SQL)
+			}
+			if !strings.Contains(status, pilotPairMatchSQL("`verify_logs`")) {
+				t.Fatalf("status lookup does not share the unambiguous pair matcher: %s", status)
+			}
+			if !strings.Contains(status, `COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(`+"`verify_logs`"+`.query_attributes_v1, '$."http.response.status_code"')), '')`) {
+				t.Fatalf("explicit request status must take precedence: %s", status)
+			}
+		})
+	}
+}
+
+func TestCodexDashboardTokenSumsRemainNullable(t *testing.T) {
+	statement, handled, err := buildCodexDashboardStatement(
+		&oceanBaseStore{cfg: config{TablePrefix: "verify", MaxLimit: 100}},
+		dashboardRequest{QueryKey: "codex.models.token_timeseries"},
+		"org_id = ?",
+		[]any{"default"},
+	)
+	if err != nil || !handled {
+		t.Fatalf("handled=%v err=%v", handled, err)
+	}
+	for _, want := range []string{"SUM(input_tokens) AS input_tokens", "SUM(output_tokens) AS output_tokens"} {
+		if !strings.Contains(statement.SQL, want) {
+			t.Fatalf("SQL missing nullable aggregate %q: %s", want, statement.SQL)
+		}
+	}
+	for _, reject := range []string{"COALESCE(SUM(input_tokens), 0)", "COALESCE(SUM(output_tokens), 0)"} {
+		if strings.Contains(statement.SQL, reject) {
+			t.Fatalf("SQL unexpectedly defaults missing usage to zero: %s", statement.SQL)
+		}
+	}
+	sum := logTokenSumSQL("input_token_count")
+	if !strings.Contains(sum, logOptionalNumberAttributeSQL("input_token_count")) || strings.Contains(sum, "COALESCE") {
+		t.Fatalf("summary token sum must remain nullable: %s", sum)
 	}
 }
 

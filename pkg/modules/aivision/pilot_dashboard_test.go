@@ -16,6 +16,26 @@ func TestPilotDurationPairingSkipsMeasuredRows(t *testing.T) {
 	}
 }
 
+func TestPilotPairingRejectsConflictingAgentAndTurn(t *testing.T) {
+	match := pilotPairMatchSQL("logs")
+	for _, key := range []string{"gen_ai.agent.id", "gen_ai.turn.id"} {
+		pair := pilotAttributeSQL("pilot_pair", key)
+		outer := pilotAttributeSQL("logs", key)
+		condition := `(` + pair + ` IS NULL OR ` + outer + ` IS NULL OR ` + pair + ` = ` + outer + `)`
+		if !strings.Contains(match, condition) {
+			t.Fatalf("pair matcher does not reject conflicting %s: %s", key, match)
+		}
+	}
+	for name, query := range map[string]string{
+		"duration": pilotModelDurationSQL("logs", pilotRequestEvents, logOptionalNumberAttributeSQL("duration_ms"), "0"),
+		"status":   pilotRequestStatusSQL("logs"),
+	} {
+		if !strings.Contains(query, match) {
+			t.Fatalf("%s lookup does not share the identity matcher: %s", name, query)
+		}
+	}
+}
+
 func TestPilotStatusProjectionMapsCancelledAndBlockedOutcomes(t *testing.T) {
 	store := &oceanBaseStore{cfg: config{TablePrefix: "verify"}}
 	projection := store.pilotStatusProjection("trace_span")

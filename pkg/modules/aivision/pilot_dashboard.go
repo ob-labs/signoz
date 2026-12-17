@@ -93,42 +93,77 @@ const (
 	pilotResponseEvents = `('llm.response', 'gen_ai.model.response')`
 )
 
+func pilotAttributeSQL(alias, key string) string {
+	return `NULLIF(JSON_UNQUOTE(JSON_EXTRACT(` + alias + `.` + ingest.LogQueryAttributesColumn + `, '$."` + key + `"')), '')`
+}
+
+func pilotPairMatchSQL(table string) string {
+	pair := func(key string) string { return pilotAttributeSQL("pilot_pair", key) }
+	outer := func(key string) string { return pilotAttributeSQL(table, key) }
+	identity := `(` + pair("gen_ai.request.id") + ` = ` + outer("gen_ai.request.id") + ` OR (
+		(` + pair("gen_ai.request.id") + ` IS NULL OR ` + outer("gen_ai.request.id") + ` IS NULL) AND
+		(` + pair("gen_ai.step.id") + ` = ` + outer("gen_ai.step.id") + ` OR (
+			(` + pair("gen_ai.step.id") + ` IS NULL OR ` + outer("gen_ai.step.id") + ` IS NULL) AND
+			` + pair("opencode.message.id") + ` = ` + outer("opencode.message.id") + `
+		))
+	))`
+	sameKnown := func(key string) string {
+		return `(` + pair(key) + ` IS NULL OR ` + outer(key) + ` IS NULL OR ` + pair(key) + ` = ` + outer(key) + `)`
+	}
+	return strings.Join([]string{
+		`pilot_pair.org_id = ` + table + `.org_id`,
+		`pilot_pair.space_id = ` + table + `.space_id`,
+		`pilot_pair.trace_id = ` + table + `.trace_id`,
+		`pilot_pair.user_id = ` + table + `.user_id`,
+		`pilot_pair.agent_product = ` + table + `.agent_product`,
+		`pilot_pair.session_id = ` + table + `.session_id`,
+		`JSON_EXTRACT(pilot_pair.resource_attributes, '$."aivision.agent.id"') <=> JSON_EXTRACT(` + table + `.resource_attributes, '$."aivision.agent.id"')`,
+		sameKnown("gen_ai.agent.id"),
+		sameKnown("gen_ai.turn.id"),
+		identity,
+	}, `
+        AND `)
+}
+
+func pilotCompanionSQL(table, additionalWhere string, value func(source, start, end string) string) string {
+	source := pilotAttributeSQL("pilot_pair", "pilot.event.name")
+	start := `MAX(CASE WHEN ` + source + ` IN ` + pilotRequestEvents + ` THEN pilot_pair.timestamp END)`
+	end := `MAX(CASE WHEN ` + source + ` IN ` + pilotResponseEvents + ` THEN pilot_pair.timestamp END)`
+	where := pilotPairMatchSQL(table)
+	if additionalWhere != "" {
+		where = additionalWhere + `
+        AND ` + where
+	}
+	return `(SELECT CASE WHEN COUNT(CASE WHEN ` + source + ` IN ` + pilotRequestEvents + ` THEN 1 END) = 1
+		AND COUNT(CASE WHEN ` + source + ` IN ` + pilotResponseEvents + ` THEN 1 END) = 1
+		AND ` + end + ` > ` + start + ` THEN ` + value(source, start, end) + ` END
+		FROM ` + table + ` AS pilot_pair
+		WHERE ` + where + `)`
+}
+
 // Only the counted model row receives the measurement, even when the two
 // source events arrived in different uploads. The trace index bounds the
 // lookup; never pair records across subject, project scope, or session.
 func pilotModelDurationSQL(table, countedEvents, measured, legacy string) string {
-	attr := func(qualifier, key string) string {
-		a := qualifier + `.` + ingest.LogQueryAttributesColumn
-		return `NULLIF(JSON_UNQUOTE(JSON_EXTRACT(` + a + `, '$."` + key + `"')), '')`
-	}
-	pairRequest, outerRequest := attr("pilot_pair", "gen_ai.request.id"), attr(table, "gen_ai.request.id")
-	pairStep, outerStep := attr("pilot_pair", "gen_ai.step.id"), attr(table, "gen_ai.step.id")
-	pairMessage, outerMessage := attr("pilot_pair", "opencode.message.id"), attr(table, "opencode.message.id")
-	identity := `(` + pairRequest + ` = ` + outerRequest + ` OR (
-		(` + pairRequest + ` IS NULL OR ` + outerRequest + ` IS NULL) AND
-		(` + pairStep + ` = ` + outerStep + ` OR (
-			(` + pairStep + ` IS NULL OR ` + outerStep + ` IS NULL) AND ` + pairMessage + ` = ` + outerMessage + `
-		))
-	))`
-	source := attr("pilot_pair", "pilot.event.name")
-	start := `MAX(CASE WHEN ` + source + ` IN ` + pilotRequestEvents + ` THEN pilot_pair.timestamp END)`
-	end := `MAX(CASE WHEN ` + source + ` IN ` + pilotResponseEvents + ` THEN pilot_pair.timestamp END)`
-	elapsed := `(SELECT CASE WHEN COUNT(CASE WHEN ` + source + ` IN ` + pilotRequestEvents + ` THEN 1 END) = 1
-		AND COUNT(CASE WHEN ` + source + ` IN ` + pilotResponseEvents + ` THEN 1 END) = 1
-		AND ` + end + ` > ` + start + ` THEN (` + end + ` - ` + start + `) / 1000000.0 END
-		FROM ` + table + ` AS pilot_pair
-		WHERE NULLIF(JSON_UNQUOTE(JSON_EXTRACT(` + table + `.` + ingest.LogQueryAttributesColumn + `, '$."duration_ms"')), '') IS NULL
-		AND pilot_pair.org_id = ` + table + `.org_id
-		AND pilot_pair.space_id = ` + table + `.space_id AND pilot_pair.trace_id = ` + table + `.trace_id
-		AND pilot_pair.user_id = ` + table + `.user_id AND pilot_pair.agent_product = ` + table + `.agent_product
-		AND pilot_pair.session_id = ` + table + `.session_id
-		AND JSON_EXTRACT(pilot_pair.resource_attributes, '$."aivision.agent.id"') <=>
-			JSON_EXTRACT(` + table + `.resource_attributes, '$."aivision.agent.id"')
-		AND ` + identity + `)`
+	elapsed := pilotCompanionSQL(table,
+		pilotAttributeSQL(table, "duration_ms")+` IS NULL`,
+		func(_, start, end string) string { return `(` + end + ` - ` + start + `) / 1000000.0` })
 	return `(CASE WHEN ` + pilotLogSQL() + ` THEN COALESCE(` + measured + `,
-		CASE WHEN ` + attr(table, "pilot.event.name") + ` IN ` + countedEvents + `
+		CASE WHEN ` + pilotAttributeSQL(table, "pilot.event.name") + ` IN ` + countedEvents + `
 			AND ` + table + `.trace_id <> '' AND ` + table + `.session_id <> '' THEN ` + elapsed + ` END)
 		ELSE ` + legacy + ` END)`
+}
+
+func pilotRequestStatusSQL(table string) string {
+	status := pilotAttributeSQL(table, "http.response.status_code")
+	fallback := pilotCompanionSQL(table, "", func(source, _, _ string) string {
+		return `MAX(CASE WHEN ` + source + ` IN ` + pilotResponseEvents + ` THEN ` +
+			pilotAttributeSQL("pilot_pair", "http.response.status_code") + ` END)`
+	})
+	return `(CASE WHEN ` + pilotAttributeSQL(table, "pilot.event.name") + ` IN ` + pilotRequestEvents + `
+		AND ` + table + `.trace_id <> '' AND ` + table + `.session_id <> ''
+		THEN COALESCE(` + status + `, ` + fallback + `)
+		ELSE ` + status + ` END)`
 }
 
 func (store *oceanBaseStore) applyPilotActiveTime(ctx context.Context, org string, request dashboardRequest, rows []map[string]any) error {
