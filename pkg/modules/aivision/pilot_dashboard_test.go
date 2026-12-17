@@ -22,7 +22,7 @@ func TestPilotPairingRejectsConflictingAgentAndTurn(t *testing.T) {
 		key string
 		sql func(alias string) string
 	}{
-		{"gen_ai.agent.id", func(alias string) string { return pilotInstanceAttributeSQL(alias, "gen_ai.agent.id") }},
+		{"gen_ai.agent.id", pilotInstanceAttributeSQL},
 		{"gen_ai.turn.id", func(alias string) string { return pilotAttributeSQL(alias, "gen_ai.turn.id") }},
 	} {
 		pair := identity.sql("pilot_pair")
@@ -44,7 +44,7 @@ func TestPilotPairingRejectsConflictingAgentAndTurn(t *testing.T) {
 
 func TestPilotAgentInstancePrefersResourceAttribute(t *testing.T) {
 	for _, alias := range []string{"pilot_pair", "logs"} {
-		got := pilotInstanceAttributeSQL(alias, "gen_ai.agent.id")
+		got := pilotInstanceAttributeSQL(alias)
 		want := `COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(` + alias + `.resource_attributes, '$."gen_ai.agent.id"')), ''), ` +
 			pilotAttributeSQL(alias, "gen_ai.agent.id") + `)`
 		if got != want {

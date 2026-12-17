@@ -97,7 +97,8 @@ func pilotAttributeSQL(alias, key string) string {
 	return `NULLIF(JSON_UNQUOTE(JSON_EXTRACT(` + alias + `.` + ingest.LogQueryAttributesColumn + `, '$."` + key + `"')), '')`
 }
 
-func pilotInstanceAttributeSQL(alias, key string) string {
+func pilotInstanceAttributeSQL(alias string) string {
+	const key = "gen_ai.agent.id"
 	return `COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(` + alias + `.resource_attributes, '$."` + key + `"')), ''), ` + pilotAttributeSQL(alias, key) + `)`
 }
 
@@ -122,7 +123,7 @@ func pilotPairMatchSQL(table string) string {
 		`pilot_pair.agent_product = ` + table + `.agent_product`,
 		`pilot_pair.session_id = ` + table + `.session_id`,
 		`JSON_EXTRACT(pilot_pair.resource_attributes, '$."aivision.agent.id"') <=> JSON_EXTRACT(` + table + `.resource_attributes, '$."aivision.agent.id"')`,
-		sameKnown(pilotInstanceAttributeSQL("pilot_pair", "gen_ai.agent.id"), pilotInstanceAttributeSQL(table, "gen_ai.agent.id")),
+		sameKnown(pilotInstanceAttributeSQL("pilot_pair"), pilotInstanceAttributeSQL(table)),
 		sameKnown(pair("gen_ai.turn.id"), outer("gen_ai.turn.id")),
 		identity,
 	}, `
