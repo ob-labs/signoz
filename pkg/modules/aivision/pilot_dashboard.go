@@ -97,6 +97,10 @@ func pilotAttributeSQL(alias, key string) string {
 	return `NULLIF(JSON_UNQUOTE(JSON_EXTRACT(` + alias + `.` + ingest.LogQueryAttributesColumn + `, '$."` + key + `"')), '')`
 }
 
+func pilotInstanceAttributeSQL(alias, key string) string {
+	return `COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(` + alias + `.resource_attributes, '$."` + key + `"')), ''), ` + pilotAttributeSQL(alias, key) + `)`
+}
+
 func pilotPairMatchSQL(table string) string {
 	pair := func(key string) string { return pilotAttributeSQL("pilot_pair", key) }
 	outer := func(key string) string { return pilotAttributeSQL(table, key) }
@@ -107,8 +111,8 @@ func pilotPairMatchSQL(table string) string {
 			` + pair("opencode.message.id") + ` = ` + outer("opencode.message.id") + `
 		))
 	))`
-	sameKnown := func(key string) string {
-		return `(` + pair(key) + ` IS NULL OR ` + outer(key) + ` IS NULL OR ` + pair(key) + ` = ` + outer(key) + `)`
+	sameKnown := func(pairValue, outerValue string) string {
+		return `(` + pairValue + ` IS NULL OR ` + outerValue + ` IS NULL OR ` + pairValue + ` = ` + outerValue + `)`
 	}
 	return strings.Join([]string{
 		`pilot_pair.org_id = ` + table + `.org_id`,
@@ -118,8 +122,8 @@ func pilotPairMatchSQL(table string) string {
 		`pilot_pair.agent_product = ` + table + `.agent_product`,
 		`pilot_pair.session_id = ` + table + `.session_id`,
 		`JSON_EXTRACT(pilot_pair.resource_attributes, '$."aivision.agent.id"') <=> JSON_EXTRACT(` + table + `.resource_attributes, '$."aivision.agent.id"')`,
-		sameKnown("gen_ai.agent.id"),
-		sameKnown("gen_ai.turn.id"),
+		sameKnown(pilotInstanceAttributeSQL("pilot_pair", "gen_ai.agent.id"), pilotInstanceAttributeSQL(table, "gen_ai.agent.id")),
+		sameKnown(pair("gen_ai.turn.id"), outer("gen_ai.turn.id")),
 		identity,
 	}, `
         AND `)

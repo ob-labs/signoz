@@ -253,94 +253,113 @@ func TestOceanBaseCodexPilotRequestResponsePairing(t *testing.T) {
 
 	base := time.Date(2026, time.December, 10, 12, 0, 0, 0, time.UTC)
 	const step = time.Hour
-	const resource = `{"aivision.agent.id":"agent-instance"}`
-	insert := func(start time.Time, session, logID string, offset time.Duration, event, attrs string) {
+	const instanceResource = `{"aivision.agent.id":"agent-instance"}`
+	resourceWithAgent := func(agent string) string {
+		return `{"aivision.agent.id":"agent-instance","gen_ai.agent.id":"` + agent + `"}`
+	}
+	insert := func(start time.Time, session, logID string, offset time.Duration, event, resource, attrs string) {
 		_, err := db.ExecContext(ctx, `INSERT INTO `+table+`
   (org_id, space_id, user_id, agent_product, timestamp, log_id, trace_id, span_id, session_id, event_name, resource_attributes, attributes)
   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
 			"org", "space", "owner", "Codex", start.Add(offset).UnixNano(), logID, "trace-"+session, "span-1", session, event, resource, attrs)
 		require.NoError(t, err)
 	}
+	type responseFixture struct {
+		offset   time.Duration
+		resource string
+		attrs    string
+	}
 	cases := []struct {
-		name      string
-		request   string
-		responses []struct {
-			offset time.Duration
-			attrs  string
-		}
+		name          string
+		resource      string
+		request       string
+		responses     []responseFixture
 		wantCost      *float64
 		wantStatus    *string
 		wantErrors    int64
 		wantServerErr int64
 	}{
 		{
-			name:    "split-503",
-			request: `{"pilot.event.name":"llm.request","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1"}`,
-			responses: []struct {
-				offset time.Duration
-				attrs  string
-			}{{400 * time.Millisecond, `{"pilot.event.name":"llm.response","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1","http.response.status_code":503,"error.type":"upstream"}`}},
-			wantCost: floatPtr(400), wantStatus: stringPtr("503"), wantErrors: 1, wantServerErr: 1,
+			name:      "legacy-split-503",
+			request:   `{"pilot.event.name":"llm.request","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1"}`,
+			responses: []responseFixture{{400 * time.Millisecond, "", `{"pilot.event.name":"llm.response","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1","http.response.status_code":503,"error.type":"upstream"}`}},
+			wantCost:  floatPtr(400), wantStatus: stringPtr("503"), wantErrors: 1, wantServerErr: 1,
 		},
 		{
-			name:    "same-batch-explicit-status",
-			request: `{"pilot.event.name":"llm.request","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1","duration_ms":400,"http.response.status_code":503}`,
-			responses: []struct {
-				offset time.Duration
-				attrs  string
-			}{{400 * time.Millisecond, `{"pilot.event.name":"llm.response","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1","http.response.status_code":418}`}},
-			wantCost: floatPtr(400), wantStatus: stringPtr("503"), wantErrors: 1, wantServerErr: 1,
+			name:      "same-batch-explicit-status",
+			request:   `{"pilot.event.name":"llm.request","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1","duration_ms":400,"http.response.status_code":503}`,
+			responses: []responseFixture{{400 * time.Millisecond, "", `{"pilot.event.name":"llm.response","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1","http.response.status_code":418}`}},
+			wantCost:  floatPtr(400), wantStatus: stringPtr("503"), wantErrors: 1, wantServerErr: 1,
 		},
 		{
-			name:    "explicit-request-status",
-			request: `{"pilot.event.name":"llm.request","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1","http.response.status_code":418}`,
-			responses: []struct {
-				offset time.Duration
-				attrs  string
-			}{{400 * time.Millisecond, `{"pilot.event.name":"llm.response","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1","http.response.status_code":503}`}},
-			wantCost: floatPtr(400), wantStatus: stringPtr("418"), wantErrors: 1, wantServerErr: 0,
+			name:      "explicit-request-status",
+			request:   `{"pilot.event.name":"llm.request","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1","http.response.status_code":418}`,
+			responses: []responseFixture{{400 * time.Millisecond, "", `{"pilot.event.name":"llm.response","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1","http.response.status_code":503}`}},
+			wantCost:  floatPtr(400), wantStatus: stringPtr("418"), wantErrors: 1, wantServerErr: 0,
 		},
 		{
-			name:    "agent-conflict",
-			request: `{"pilot.event.name":"llm.request","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1"}`,
-			responses: []struct {
-				offset time.Duration
-				attrs  string
-			}{{400 * time.Millisecond, `{"pilot.event.name":"llm.response","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-2","gen_ai.turn.id":"turn-1","model":"model-1","http.response.status_code":503}`}},
+			name:      "legacy-agent-conflict",
+			request:   `{"pilot.event.name":"llm.request","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1"}`,
+			responses: []responseFixture{{400 * time.Millisecond, "", `{"pilot.event.name":"llm.response","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-2","gen_ai.turn.id":"turn-1","model":"model-1","http.response.status_code":503}`}},
 		},
 		{
-			name:    "turn-conflict",
-			request: `{"pilot.event.name":"llm.request","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1"}`,
-			responses: []struct {
-				offset time.Duration
-				attrs  string
-			}{{400 * time.Millisecond, `{"pilot.event.name":"llm.response","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-2","model":"model-1","http.response.status_code":503}`}},
+			name:      "resource-split-503",
+			resource:  resourceWithAgent("agent-1"),
+			request:   `{"pilot.event.name":"llm.request","gen_ai.step.id":"step-1","gen_ai.turn.id":"turn-1","model":"model-1"}`,
+			responses: []responseFixture{{400 * time.Millisecond, "", `{"pilot.event.name":"llm.response","gen_ai.step.id":"step-1","gen_ai.turn.id":"turn-1","model":"model-1","http.response.status_code":503}`}},
+			wantCost:  floatPtr(400), wantStatus: stringPtr("503"), wantErrors: 1, wantServerErr: 1,
 		},
 		{
-			name:    "request-id-conflict",
-			request: `{"pilot.event.name":"llm.request","gen_ai.step.id":"step-1","gen_ai.request.id":"req-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1"}`,
-			responses: []struct {
-				offset time.Duration
-				attrs  string
-			}{{400 * time.Millisecond, `{"pilot.event.name":"llm.response","gen_ai.step.id":"step-1","gen_ai.request.id":"req-2","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1","http.response.status_code":503}`}},
+			name:      "resource-agent-conflict",
+			resource:  resourceWithAgent("agent-1"),
+			request:   `{"pilot.event.name":"llm.request","gen_ai.step.id":"step-1","gen_ai.turn.id":"turn-1","model":"model-1"}`,
+			responses: []responseFixture{{400 * time.Millisecond, resourceWithAgent("agent-2"), `{"pilot.event.name":"llm.response","gen_ai.step.id":"step-1","gen_ai.turn.id":"turn-1","model":"model-1","http.response.status_code":503}`}},
+		},
+		{
+			name:      "resource-beats-log-reject",
+			resource:  resourceWithAgent("agent-1"),
+			request:   `{"pilot.event.name":"llm.request","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1"}`,
+			responses: []responseFixture{{400 * time.Millisecond, resourceWithAgent("agent-2"), `{"pilot.event.name":"llm.response","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1","http.response.status_code":503}`}},
+		},
+		{
+			name:      "resource-beats-log-match",
+			resource:  resourceWithAgent("agent-1"),
+			request:   `{"pilot.event.name":"llm.request","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1"}`,
+			responses: []responseFixture{{400 * time.Millisecond, "", `{"pilot.event.name":"llm.response","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-2","gen_ai.turn.id":"turn-1","model":"model-1","http.response.status_code":503}`}},
+			wantCost:  floatPtr(400), wantStatus: stringPtr("503"), wantErrors: 1, wantServerErr: 1,
+		},
+		{
+			name:      "turn-conflict",
+			request:   `{"pilot.event.name":"llm.request","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1"}`,
+			responses: []responseFixture{{400 * time.Millisecond, "", `{"pilot.event.name":"llm.response","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-2","model":"model-1","http.response.status_code":503}`}},
+		},
+		{
+			name:      "request-id-conflict",
+			request:   `{"pilot.event.name":"llm.request","gen_ai.step.id":"step-1","gen_ai.request.id":"req-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1"}`,
+			responses: []responseFixture{{400 * time.Millisecond, "", `{"pilot.event.name":"llm.response","gen_ai.step.id":"step-1","gen_ai.request.id":"req-2","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1","http.response.status_code":503}`}},
 		},
 		{
 			name:    "ambiguous-responses",
 			request: `{"pilot.event.name":"llm.request","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1"}`,
-			responses: []struct {
-				offset time.Duration
-				attrs  string
-			}{
-				{400 * time.Millisecond, `{"pilot.event.name":"llm.response","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1","http.response.status_code":503}`},
-				{500 * time.Millisecond, `{"pilot.event.name":"llm.response","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1","http.response.status_code":504}`},
+			responses: []responseFixture{
+				{400 * time.Millisecond, "", `{"pilot.event.name":"llm.response","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1","http.response.status_code":503}`},
+				{500 * time.Millisecond, "", `{"pilot.event.name":"llm.response","gen_ai.step.id":"step-1","gen_ai.agent.id":"agent-1","gen_ai.turn.id":"turn-1","model":"model-1","http.response.status_code":504}`},
 			},
 		},
 	}
 	for i, tc := range cases {
 		start := base.Add(time.Duration(i) * step)
-		insert(start, tc.name, tc.name+"-request", 0, "codex.api_request", tc.request)
+		resource := tc.resource
+		if resource == "" {
+			resource = instanceResource
+		}
+		insert(start, tc.name, tc.name+"-request", 0, "codex.api_request", resource, tc.request)
 		for j, response := range tc.responses {
-			insert(start, tc.name, tc.name+"-response-"+strconv.Itoa(j), response.offset, "codex.sse_event", response.attrs)
+			responseResource := response.resource
+			if responseResource == "" {
+				responseResource = resource
+			}
+			insert(start, tc.name, tc.name+"-response-"+strconv.Itoa(j), response.offset, "codex.sse_event", responseResource, response.attrs)
 		}
 	}
 

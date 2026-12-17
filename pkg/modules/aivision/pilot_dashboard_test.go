@@ -18,12 +18,18 @@ func TestPilotDurationPairingSkipsMeasuredRows(t *testing.T) {
 
 func TestPilotPairingRejectsConflictingAgentAndTurn(t *testing.T) {
 	match := pilotPairMatchSQL("logs")
-	for _, key := range []string{"gen_ai.agent.id", "gen_ai.turn.id"} {
-		pair := pilotAttributeSQL("pilot_pair", key)
-		outer := pilotAttributeSQL("logs", key)
+	for _, identity := range []struct {
+		key string
+		sql func(alias string) string
+	}{
+		{"gen_ai.agent.id", func(alias string) string { return pilotInstanceAttributeSQL(alias, "gen_ai.agent.id") }},
+		{"gen_ai.turn.id", func(alias string) string { return pilotAttributeSQL(alias, "gen_ai.turn.id") }},
+	} {
+		pair := identity.sql("pilot_pair")
+		outer := identity.sql("logs")
 		condition := `(` + pair + ` IS NULL OR ` + outer + ` IS NULL OR ` + pair + ` = ` + outer + `)`
 		if !strings.Contains(match, condition) {
-			t.Fatalf("pair matcher does not reject conflicting %s: %s", key, match)
+			t.Fatalf("pair matcher does not reject conflicting %s: %s", identity.key, match)
 		}
 	}
 	for name, query := range map[string]string{
@@ -32,6 +38,17 @@ func TestPilotPairingRejectsConflictingAgentAndTurn(t *testing.T) {
 	} {
 		if !strings.Contains(query, match) {
 			t.Fatalf("%s lookup does not share the identity matcher: %s", name, query)
+		}
+	}
+}
+
+func TestPilotAgentInstancePrefersResourceAttribute(t *testing.T) {
+	for _, alias := range []string{"pilot_pair", "logs"} {
+		got := pilotInstanceAttributeSQL(alias, "gen_ai.agent.id")
+		want := `COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(` + alias + `.resource_attributes, '$."gen_ai.agent.id"')), ''), ` +
+			pilotAttributeSQL(alias, "gen_ai.agent.id") + `)`
+		if got != want {
+			t.Fatalf("instance identity for %s = %s, want %s", alias, got, want)
 		}
 	}
 }
