@@ -1,0 +1,24 @@
+pkg/modules/aivision/pilot_dashboard.go
+  s_b90376bdaea1f1::t_5f45cde4688028 100-101,126
+pkg/modules/aivision/pilot_dashboard_test.go
+  s_b90376bdaea1f1::t_5f45cde4688028 25,47
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "c28c5dbdf721af2b7bbe265b6fe385d4b9c408f4",
+  "prompts": {},
+  "sessions": {
+    "s_b90376bdaea1f1": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28374-a6f7-78e3-84d4-7870e40a51e5",
+        "model": "group/keygate-bb43a640f04c8e55"
+      },
+      "human_author": "laochou.sc <laochou.sc@digital-engine.com>"
+    }
+  },
+  "trace_turns": {
+    "t_5f45cde4688028": 1
+  }
+}
