@@ -105,7 +105,7 @@ var telemetryDashboardProfiles = []telemetryDashboardProfile{
 		inputTokenKeys:     []string{"gen_ai.usage.input_tokens", "input_tokens", "input_token_count"},
 		outputTokenKeys:    []string{"gen_ai.usage.output_tokens", "output_tokens", "output_token_count"},
 		cacheReadTokenKeys: []string{"agentic.usage.cache_read_tokens", "cache_read_tokens", "cached_token_count"},
-		reasoningTokenKeys: []string{"agentic.usage.reasoning_tokens", "gen_ai.usage.reasoning_tokens"},
+		reasoningTokenKeys: []string{"agentic.usage.reasoning_tokens", "gen_ai.usage.reasoning_tokens", "gen_ai.usage.output_reasoning_tokens", "gen_ai.usage.reasoning.output_tokens", "gen_ai.usage.reasoning_output_tokens"},
 		serviceKeys:        []string{"service.name"},
 		toolNameKeys:       []string{"agentic.tool.name", "tool_name"},
 		toolDecisionKeys:   []string{"agentic.tool.decision", "decision"},
@@ -180,11 +180,29 @@ func buildTelemetryDashboardStatement(store *oceanBaseStore, request dashboardRe
 	outputTokens := telemetryNumberSQL(profile.outputTokenKeys...)
 	cacheReadTokens := telemetryNumberSQL(profile.cacheReadTokenKeys...)
 	cacheCreationTokens := telemetryNumberSQL(profile.cacheCreationTokenKeys...)
-	reasoningTokens := telemetryNumberSQL(profile.reasoningTokenKeys...)
+	cacheTotal := telemetrySumSQL(cacheCreationTokens)
+	if len(profile.cacheCreationTokenKeys) == 0 {
+		cacheCreationTokens = logOptionalNumberAttributeSQL("cache_creation_tokens")
+		cacheTotal = `SUM(` + cacheCreationTokens + `)`
+	}
+	// Reasoning is an optional usage bucket: a row that did not report it stays
+	// NULL so the aggregate can distinguish "never reported" from "reported zero",
+	// the same rule AI Vision applies to optional usage fields.
+	reasoningTokens := telemetryOptionalNumberSQL(profile.reasoningTokenKeys...)
+	reasoningTotal := telemetryOptionalSumSQL(reasoningTokens)
+	eventInputTokens := telemetryOptionalNumberSQL(profile.inputTokenKeys...)
+	eventOutputTokens := telemetryOptionalNumberSQL(profile.outputTokenKeys...)
+	eventCacheReadTokens := telemetryOptionalNumberSQL(profile.cacheReadTokenKeys...)
+	eventCacheCreationTokens := telemetryOptionalNumberSQL(profile.cacheCreationTokenKeys...)
+	if len(profile.cacheCreationTokenKeys) == 0 {
+		eventCacheCreationTokens = logOptionalNumberAttributeSQL("cache_creation_tokens")
+	}
 	duration := telemetryNumberSQL("duration_ms", "gen_ai.duration_ms")
+	modelDuration := pilotModelDurationSQL(table, pilotResponseEvents, logOptionalNumberAttributeSQL("duration_ms"), duration)
 	apiCondition := telemetryEventCondition(eventName, profile.apiEvent, profile.apiBody)
-	toolResultCondition := telemetryEventCondition(eventName, profile.toolResultEvent, profile.toolResultBody)
+	toolResultCondition := pilotToolConditionSQL(eventName, telemetryEventCondition(eventName, profile.toolResultEvent, profile.toolResultBody))
 	toolTrendCondition := telemetryEventCondition(eventName, profile.toolTrendEvent, profile.toolTrendBody)
+	usageTrendCondition := pilotToolConditionSQL(eventName, toolTrendCondition)
 	promptCondition := telemetryEventCondition(eventName, profile.promptEvent, profile.promptBody)
 	username := telemetryUsernameSQL()
 
@@ -195,33 +213,40 @@ func buildTelemetryDashboardStatement(store *oceanBaseStore, request dashboardRe
 ` + telemetrySumSQL(inputTokens) + ` AS input_tokens,
 ` + telemetrySumSQL(outputTokens) + ` AS output_tokens,
 ` + telemetrySumSQL(cacheReadTokens) + ` AS cache_read_tokens,
-` + telemetrySumSQL(cacheCreationTokens) + ` AS cache_creation_tokens,
-` + telemetrySumSQL(reasoningTokens) + ` AS reasoning_tokens,
+` + cacheTotal + ` AS cache_creation_tokens,
+` + reasoningTotal + ` AS reasoning_tokens,
 ` + telemetrySumSQL(duration) + ` AS active_time_ms,
 COUNT(DISTINCT NULLIF(` + sessionID + `, '')) AS total_sessions,
 COALESCE(SUM(CASE WHEN ` + apiCondition + ` THEN 1 ELSE 0 END), 0) AS request_count,
-COUNT(DISTINCT NULLIF(` + username + `, '')) AS total_users
+COUNT(DISTINCT NULLIF(` + username + `, '')) AS total_users, ` + pilotDashboardCoverageSQL() + `
 FROM ` + table + ` WHERE ` + where
 		statement.Args = cloneDashboardArgs(args)
 		statement.Columns = dashboardColumns("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens", "reasoning_tokens", "active_time_ms", "total_sessions", "request_count", "total_users")
 
 	case "overview.event_stream":
 		limit := dashboardLimitDefault(request.Params, store.cfg.MaxLimit, 100)
+		event := `COALESCE(NULLIF(` + eventName + `, ''), NULLIF(body_text, ''), 'event')`
+		tail, pageArgs, err := eventStreamPage(request.Params, event, args, limit)
+		if err != nil {
+			return dashboardStatement{}, true, err
+		}
 		statement.SQL = `SELECT
+(COUNT(*) OVER ()) AS event_total,
 (timestamp DIV 1000000) AS time,
-COALESCE(NULLIF(` + eventName + `, ''), NULLIF(body_text, ''), 'event') AS event,
-` + duration + ` AS cost_ms,
+` + event + ` AS event,
+` + modelDuration + ` AS cost_ms,
 ` + model + ` AS model,
-` + inputTokens + ` AS input_tokens,
-` + cacheReadTokens + ` AS cache_read_tokens,
-` + cacheCreationTokens + ` AS cache_creation_tokens,
-` + outputTokens + ` AS output_tokens,
+` + eventInputTokens + ` AS input_tokens,
+` + eventCacheReadTokens + ` AS cache_read_tokens,
+` + eventCacheCreationTokens + ` AS cache_creation_tokens,
+` + eventOutputTokens + ` AS output_tokens,
 ` + reasoningTokens + ` AS reasoning_tokens
-FROM ` + table + ` WHERE ` + where + ` ORDER BY timestamp DESC LIMIT ?`
-		statement.Args = append(cloneDashboardArgs(args), limit)
+FROM ` + table + ` WHERE ` + where + tail
+		statement.Args = pageArgs
 		statement.Columns = mixedDashboardColumns(
 			dashboardColumn{Key: "time", Type: "timestamp"},
 			dashboardColumn{Key: "event", Type: "string"},
+			dashboardColumn{Key: "event_total", Type: "number"},
 			dashboardColumn{Key: "cost_ms", Type: "number"},
 			dashboardColumn{Key: "model", Type: "string"},
 			dashboardColumn{Key: "input_tokens", Type: "number"},
@@ -238,8 +263,8 @@ FROM ` + table + ` WHERE ` + where + ` ORDER BY timestamp DESC LIMIT ?`
 ` + telemetrySumSQL(inputTokens) + ` AS input_tokens,
 ` + telemetrySumSQL(outputTokens) + ` AS output_tokens,
 ` + telemetrySumSQL(cacheReadTokens) + ` AS cache_read_tokens,
-` + telemetrySumSQL(cacheCreationTokens) + ` AS cache_creation_tokens,
-` + telemetrySumSQL(reasoningTokens) + ` AS reasoning_tokens
+` + cacheTotal + ` AS cache_creation_tokens,
+` + reasoningTotal + ` AS reasoning_tokens
 FROM ` + table + ` WHERE ` + where + ` GROUP BY time ORDER BY time ASC`
 		statement.Args = prependDashboardStep(args, step)
 		statement.Columns = timeSeriesColumns(
@@ -270,7 +295,7 @@ GROUP BY time, model ORDER BY time ASC, model ASC`
 		statement.SQL = `SELECT
 ` + dashboardBucketSQL() + ` AS time,
 ` + model + ` AS model,
-` + telemetrySumSQL(reasoningTokens) + ` AS value
+` + reasoningTotal + ` AS value
 FROM ` + table + ` WHERE ` + where + ` AND ` + apiCondition + `
 GROUP BY time, model ORDER BY time ASC, model ASC`
 		statement.Args = prependDashboardStep(args, step)
@@ -356,7 +381,7 @@ ORDER BY timestamp DESC LIMIT ?`
 COUNT(*) AS request_count,
 ` + telemetrySumSQL(inputTokens) + ` AS input_tokens,
 ` + telemetrySumSQL(outputTokens) + ` AS output_tokens,
-` + telemetrySumSQL(reasoningTokens) + ` AS reasoning_tokens,
+` + reasoningTotal + ` AS reasoning_tokens,
 COALESCE(AVG(NULLIF(` + duration + `, 0)), 0) AS avg_duration_ms,
 COALESCE(SUM(CASE WHEN ` + telemetryNumberSQL("status_code", "http.response.status_code") + ` >= 400 THEN 1 ELSE 0 END), 0) AS error_count
 FROM ` + table + ` WHERE ` + where + ` AND ` + apiCondition + `
@@ -381,7 +406,7 @@ GROUP BY time, event_name ORDER BY time ASC, event_name ASC`
 	case "models.latency_timeseries":
 		step := dashboardStepMS(request.Params, request.To-request.From)
 		statement.SQL = `SELECT ` + dashboardBucketSQL() + ` AS time,
-` + model + ` AS model, COALESCE(AVG(NULLIF(` + duration + `, 0)), 0) AS value
+` + model + ` AS model, ` + pilotAverageDurationSQL(`NULLIF(`+modelDuration+`, 0)`) + ` AS value
 FROM ` + table + ` WHERE ` + where + ` AND ` + apiCondition + `
 GROUP BY time, model ORDER BY time ASC, model ASC`
 		statement.Args = prependDashboardStep(args, step)
@@ -409,7 +434,7 @@ GROUP BY time, model ORDER BY time ASC, model ASC`
 (timestamp DIV 1000000) AS time,
 ` + sessionID + ` AS session_id,
 ` + model + ` AS model,
-` + duration + ` AS cost_ms,
+` + modelDuration + ` AS cost_ms,
 ` + inputTokens + ` AS input_tokens,
 ` + cacheReadTokens + ` AS cache_read_tokens,
 ` + cacheCreationTokens + ` AS cache_creation_tokens,
@@ -448,7 +473,7 @@ FROM ` + table + ` WHERE ` + where + ` AND ` + apiCondition
 ` + toolType + ` AS tool_type,
 COUNT(*) AS invocation_count,
 COALESCE(AVG(NULLIF(` + duration + `, 0)), 0) AS avg_duration_ms,
-COALESCE(AVG(NULLIF(` + telemetryNumberSQL("tool_result_size_bytes", "result_size_bytes") + `, 0)), 0) AS avg_result_size
+AVG(` + telemetryOptionalNumberSQL("tool_result_size_bytes", "result_size_bytes") + `) AS avg_result_size
 FROM ` + table + ` WHERE ` + where + ` AND ` + toolResultCondition + `
 GROUP BY tool_name, tool_type ORDER BY invocation_count DESC`
 		statement.Args = cloneDashboardArgs(args)
@@ -460,7 +485,7 @@ GROUP BY tool_name, tool_type ORDER BY invocation_count DESC`
 
 	case "tools.timeseries":
 		step := dashboardStepMS(request.Params, request.To-request.From)
-		statement.SQL = telemetryToolTimeseriesSQL(table, where, toolTrendCondition, toolName, "tool_name")
+		statement.SQL = telemetryToolTimeseriesSQL(table, where, usageTrendCondition, toolName, "tool_name")
 		statement.Args = prependDashboardStep(args, step)
 		statement.Columns = timeSeriesColumns(dashboardColumn{Key: "tool_name", Type: "string"}, dashboardColumn{Key: "count", Type: "number"})
 
@@ -472,7 +497,7 @@ GROUP BY tool_name, tool_type ORDER BY invocation_count DESC`
 
 	case "tools.type_timeseries":
 		step := dashboardStepMS(request.Params, request.To-request.From)
-		statement.SQL = telemetryToolTimeseriesSQL(table, where, toolTrendCondition, toolType, "tool_type")
+		statement.SQL = telemetryToolTimeseriesSQL(table, where, usageTrendCondition, toolType, "tool_type")
 		statement.Args = prependDashboardStep(args, step)
 		statement.Columns = timeSeriesColumns(dashboardColumn{Key: "tool_type", Type: "string"}, dashboardColumn{Key: "count", Type: "number"})
 
@@ -483,7 +508,7 @@ GROUP BY tool_name, tool_type ORDER BY invocation_count DESC`
 ` + sessionID + ` AS session_id,
 ` + toolName + ` AS tool,
 ` + duration + ` AS cost_ms,
-` + telemetryNumberSQL("tool_result_size_bytes", "result_size_bytes") + ` AS size,
+` + telemetryOptionalNumberSQL("tool_result_size_bytes", "result_size_bytes") + ` AS size,
 ` + toolDecision + ` AS decision,
 ` + toolType + ` AS tool_type,
 ` + telemetryResourceTextSQL("host.arch") + ` AS host_arch,
@@ -636,6 +661,30 @@ func telemetrySQLLiteral(value string) string {
 
 func telemetrySumSQL(value string) string {
 	return "COALESCE(SUM(" + value + "), 0)"
+}
+
+// telemetryOptionalNumberSQL resolves the first reported alias and keeps an
+// unreported optional bucket NULL per row instead of defaulting it to zero.
+func telemetryOptionalNumberSQL(keys ...string) string {
+	parts := make([]string, 0, len(keys))
+	for _, key := range keys {
+		if strings.TrimSpace(key) != "" {
+			parts = append(parts, `CAST(NULLIF(`+logTextAttributeSQL(key)+`, '') AS DECIMAL(38,9))`)
+		}
+	}
+	if len(parts) == 0 {
+		return "NULL"
+	}
+	if len(parts) == 1 {
+		return parts[0]
+	}
+	return "COALESCE(" + strings.Join(parts, ", ") + ")"
+}
+
+// telemetryOptionalSumSQL sums only the rows that reported the bucket; the
+// total stays NULL when nothing in the group reported it.
+func telemetryOptionalSumSQL(value string) string {
+	return "SUM(" + value + ")"
 }
 
 func telemetryModelValueTimeseriesSQL(table, where, condition, model, value string) string {

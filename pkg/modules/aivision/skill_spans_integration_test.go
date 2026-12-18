@@ -31,13 +31,7 @@ func TestOceanBaseSkillSpans(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	prefix := "sn_skill_" + strings.ReplaceAll(valuer.GenerateUUID().StringValue(), "-", "")[:12]
-	table := "`" + prefix + "_traces`"
-	_, err = db.ExecContext(ctx, "CREATE TABLE "+table+" LIKE `signoz_traces`")
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		_, err := db.ExecContext(context.Background(), "DROP TABLE "+table)
-		require.NoError(t, err)
-	})
+	table := createTraceQueryTables(t, db, prefix)
 	cfg := telemetrystore.NewConfigFactory().New().(telemetrystore.Config)
 	cfg.Provider = "oceanbase"
 	cfg.OceanBase.DSN = dsn

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/SigNoz/signoz/pkg/errors"
+	"github.com/SigNoz/signoz/pkg/ingest"
 	"github.com/SigNoz/signoz/pkg/querier"
 	qbtypes "github.com/SigNoz/signoz/pkg/types/querybuildertypes/querybuildertypesv5"
 )
@@ -124,6 +125,10 @@ var nativeOutlineAttribute = traceOutlineFields(
 		"gen_ai.conversation.id", "session.id",
 		"gen_ai.tool.name",
 		"gen_ai.tool.call.name", "agentic.tool.type", "agentic.tool.raw_name",
+		"gen_ai.tool.namespace", "gen_ai.tool.call.id",
+		"gen_ai.skill.name", "agentic.skill.name",
+		"mcp.server_id", "mcp.tool_name", "gen_ai.mcp.server.name", "mcp.server.name",
+		"pilot.tool.outcome", "pilot.mcp.source", "error.type",
 		"aivision.otlp.scope.name", "aivision.otlp.scope.version",
 		"powercontext.operation", "powercontext.context.status",
 	}, []string{"langfuse.environment", "deployment.environment.name", "deployment.environment"}, []string{
@@ -139,6 +144,7 @@ var nativeOutlineAttribute = traceOutlineFields(
 		"gen_ai.usage.input_cached_tokens", "gen_ai.usage.cache_read_input_tokens",
 		"gen_ai.usage.cache_write.input_tokens", "gen_ai.usage.cache_creation_input_tokens",
 		"gen_ai.usage.reasoning.output_tokens", "gen_ai.usage.output_reasoning_tokens",
+		"gen_ai.usage.reasoning_tokens", "gen_ai.usage.reasoning_output_tokens",
 		"gen_ai.usage.input_cost", "gen_ai.usage.output_cost", "gen_ai.usage.total_cost",
 		"llm.token_count.prompt", "llm.token_count.completion", "llm.token_count.total",
 		"llm.token_count.prompt_details.cache_read", "llm.token_count.prompt_details.cache_write",
@@ -380,7 +386,7 @@ func (store *oceanBaseStore) getTraceDetail(ctx context.Context, orgID, traceID 
 	if err != nil {
 		return nativeTraceDetailResponse{}, err
 	}
-	projection := nativeSpanProjection
+	var projection string
 	source := store.tracesTable()
 	if params.TraceOutline {
 		source += " AS trace_span" + nativeOutlineResource.join + nativeOutlineAttribute.join
@@ -404,12 +410,12 @@ func (store *oceanBaseStore) getTraceDetail(ctx context.Context, orgID, traceID 
 			fmt.Sprintf(" ON preview_count <= %d AND preview_bytes <= %d AND (", maxSpans, maxBytes) + where + ")"
 		args = append(args, args...)
 		where = "1=1"
-		projection += ", preview_count, source_row_revision"
+		projection = store.pilotStatusProjection("versioned_spans") + ", preview_count, source_row_revision"
 	} else {
 		// An exact content search derives its locator from this detail. The
 		// drawer must be able to reject it after an in-place Span update.
 		source += " AS trace_span"
-		projection += ", " + nativeSpanRevision
+		projection = store.pilotStatusProjection("trace_span") + ", " + nativeSpanRevision
 	}
 	query := `SELECT ` + projection + `
 	FROM ` + source + ` WHERE ` + where + ` ORDER BY timestamp ASC`
@@ -713,7 +719,7 @@ FROM ` + store.tracesTable() + ` WHERE ` + where + ` GROUP BY trace_id ORDER BY 
 		}
 		spanRows, spanErr := store.queryRows(
 			ctx,
-			"SELECT "+nativeSpanProjection+" FROM "+store.tracesTable()+" WHERE "+spanWhere+" ORDER BY timestamp ASC",
+			"SELECT "+store.pilotStatusProjection(store.tracesTable())+" FROM "+store.tracesTable()+" WHERE "+spanWhere+" ORDER BY timestamp ASC",
 			spanArgs...,
 		)
 		if spanErr != nil {
@@ -742,33 +748,25 @@ func (store *oceanBaseStore) dashboardQuery(ctx context.Context, orgID string, r
 	response := dashboardResponse{QueryKey: request.QueryKey, Rows: []map[string]any{}, Meta: map[string]any{"from": request.From, "to": request.To}}
 	switch request.QueryKey {
 	case "codex.dashboard.summary":
-		query := `SELECT
-` + logTokenSumSQL("input_token_count") + ` AS input_tokens,
-` + logTokenSumSQL("output_token_count") + ` AS output_tokens,
-` + logTokenSumSQL("cached_token_count") + ` AS cache_read_tokens,
-COUNT(DISTINCT COALESCE(NULLIF(session_id, ''), NULLIF(` + logTextAttributeSQL("conversation.id") + `, ''))) AS total_sessions,
-COALESCE(SUM(CASE WHEN ` + codexAPIRequestSQL() + ` THEN 1 ELSE 0 END), 0) AS request_count,
-SUM(` + logNumberAttributeSQL("duration_ms") + `) AS active_time_ms
-FROM ` + store.logsTable() + ` WHERE ` + whereSQL
+		query := codexDashboardSummarySQL(store.logsTable(), whereSQL)
 		rows, err := store.queryRows(ctx, query, args...)
 		if err != nil {
 			return dashboardResponse{}, err
 		}
-		response.Columns = dashboardColumns("input_tokens", "output_tokens", "cache_read_tokens", "total_sessions", "request_count", "active_time_ms")
+		if err := store.applyPilotActiveTime(ctx, orgID, request, rows); err != nil {
+			return dashboardResponse{}, err
+		}
+		response.Columns = dashboardColumns("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens", "total_sessions", "request_count", "active_time_ms")
 		response.Rows = rows
 		return response, nil
 	case "codex.overview.event_stream":
 		limit := dashboardLimit(request.Params, store.cfg.MaxLimit)
-		query := `SELECT
-(timestamp DIV 1000000) AS time,
-COALESCE(NULLIF(event_name, ''), NULLIF(` + logTextAttributeSQL("event.name") + `, ''), 'event') AS event,
-` + logNumberAttributeSQL("duration_ms") + ` AS cost_ms,
-COALESCE(NULLIF(` + logTextAttributeSQL("model") + `, ''), NULLIF(` + logTextAttributeSQL("gen_ai.request.model") + `, ''), '') AS model,
-` + logNumberAttributeSQL("input_token_count") + ` AS input_tokens,
-` + logNumberAttributeSQL("cached_token_count") + ` AS cache_read_tokens,
-` + logNumberAttributeSQL("output_token_count") + ` AS output_tokens
-FROM ` + store.logsTable() + ` WHERE ` + whereSQL + ` ORDER BY timestamp DESC LIMIT ?`
-		queryArgs := append(append([]any{}, args...), limit)
+		event := `COALESCE(NULLIF(event_name, ''), NULLIF(` + logTextAttributeSQL("event.name") + `, ''), 'event')`
+		tail, queryArgs, err := eventStreamPage(request.Params, event, args, limit)
+		if err != nil {
+			return dashboardResponse{}, err
+		}
+		query := codexEventStreamSQL(store.logsTable(), event, whereSQL) + tail
 		rows, err := store.queryRows(ctx, query, queryArgs...)
 		if err != nil {
 			return dashboardResponse{}, err
@@ -776,10 +774,12 @@ FROM ` + store.logsTable() + ` WHERE ` + whereSQL + ` ORDER BY timestamp DESC LI
 		response.Columns = mixedDashboardColumns(
 			dashboardColumn{Key: "time", Type: "timestamp"},
 			dashboardColumn{Key: "event", Type: "string"},
+			dashboardColumn{Key: "event_total", Type: "number"},
 			dashboardColumn{Key: "cost_ms", Type: "number"},
 			dashboardColumn{Key: "model", Type: "string"},
 			dashboardColumn{Key: "input_tokens", Type: "number"},
 			dashboardColumn{Key: "cache_read_tokens", Type: "number"},
+			dashboardColumn{Key: "cache_creation_tokens", Type: "number"},
 			dashboardColumn{Key: "output_tokens", Type: "number"},
 		)
 		response.Rows = rows
@@ -791,7 +791,8 @@ FROM ` + store.logsTable() + ` WHERE ` + whereSQL + ` ORDER BY timestamp DESC LI
 (((timestamp DIV 1000000) DIV ?) * ?) AS time,
 ` + logTokenSumSQL("input_token_count") + ` AS input_tokens,
 ` + logTokenSumSQL("output_token_count") + ` AS output_tokens,
-` + logTokenSumSQL("cached_token_count") + ` AS cache_read_tokens
+` + logTokenSumSQL("cached_token_count") + ` AS cache_read_tokens,
+SUM(` + logOptionalNumberAttributeSQL("cache_creation_tokens") + `) AS cache_creation_tokens
 FROM ` + store.logsTable() + ` WHERE ` + whereSQL + ` GROUP BY time ORDER BY time ASC`
 		rows, err := store.queryRows(ctx, query, queryArgs...)
 		if err != nil {
@@ -802,6 +803,7 @@ FROM ` + store.logsTable() + ` WHERE ` + whereSQL + ` GROUP BY time ORDER BY tim
 			dashboardColumn{Key: "input_tokens", Type: "number"},
 			dashboardColumn{Key: "output_tokens", Type: "number"},
 			dashboardColumn{Key: "cache_read_tokens", Type: "number"},
+			dashboardColumn{Key: "cache_creation_tokens", Type: "number"},
 		)
 		response.Rows = rows
 		return response, nil
@@ -880,12 +882,41 @@ FROM ` + store.tracesTable() + ` WHERE ` + whereSQL
 			if err != nil {
 				return dashboardResponse{}, err
 			}
+			if err := store.applyPilotActiveTime(ctx, orgID, request, rows); err != nil {
+				return dashboardResponse{}, err
+			}
 			response.Columns = statement.Columns
 			response.Rows = rows
 			return response, nil
 		}
 		return dashboardResponse{}, fmt.Errorf("unsupported queryKey %q", request.QueryKey)
 	}
+}
+
+func codexEventStreamSQL(table, event, where string) string {
+	return `SELECT
+(COUNT(*) OVER ()) AS event_total,
+(timestamp DIV 1000000) AS time,
+` + event + ` AS event,
+` + pilotModelDurationSQL(table, pilotRequestEvents, logOptionalNumberAttributeSQL("duration_ms"), logNumberAttributeSQL("duration_ms")) + ` AS cost_ms,
+COALESCE(NULLIF(` + logTextAttributeSQL("model") + `, ''), NULLIF(` + logTextAttributeSQL("gen_ai.request.model") + `, ''), '') AS model,
+` + logOptionalNumberAttributeSQL("input_token_count") + ` AS input_tokens,
+` + logOptionalNumberAttributeSQL("cached_token_count") + ` AS cache_read_tokens,
+` + logOptionalNumberAttributeSQL("cache_creation_tokens") + ` AS cache_creation_tokens,
+` + logOptionalNumberAttributeSQL("output_token_count") + ` AS output_tokens
+FROM ` + table + ` WHERE ` + where
+}
+
+func codexDashboardSummarySQL(table, where string) string {
+	return `SELECT
+` + logTokenSumSQL("input_token_count") + ` AS input_tokens,
+` + logTokenSumSQL("output_token_count") + ` AS output_tokens,
+` + logTokenSumSQL("cached_token_count") + ` AS cache_read_tokens,
+SUM(` + logOptionalNumberAttributeSQL("cache_creation_tokens") + `) AS cache_creation_tokens,
+COUNT(DISTINCT COALESCE(NULLIF(session_id, ''), NULLIF(` + logTextAttributeSQL("conversation.id") + `, ''))) AS total_sessions,
+COALESCE(SUM(CASE WHEN ` + codexAPIRequestSQL() + ` THEN 1 ELSE 0 END), 0) AS request_count,
+SUM(` + logNumberAttributeSQL("duration_ms") + `) AS active_time_ms, ` + pilotDashboardCoverageSQL() + `
+FROM ` + table + ` WHERE ` + where
 }
 
 func dashboardWhere(orgID string, request dashboardRequest) (string, []any, error) {
@@ -1629,9 +1660,10 @@ func (store *oceanBaseStore) getSpanBatch(ctx context.Context, orgID string, par
 	// Bound only the requested spans, in the same snapshot as the read.
 	// A large sibling must not block the selected span. Do not silently
 	// drop members from a batch that exceeds either source limit.
+	projection := store.pilotStatusProjection("trace_span") + ", " + nativeSpanRevision
 	size := nativeSpanSourceBytesSQL()
 	gate := "SELECT MAX(" + size + ") AS max_bytes, SUM(" + size + ") AS total_bytes FROM " + store.tracesTable() + " WHERE " + where
-	query := "SELECT " + nativeSpanProjection + ", " + nativeSpanRevision +
+	query := "SELECT " + projection +
 		" FROM (" + gate + ") span_gate JOIN " + store.tracesTable() + " AS trace_span" +
 		fmt.Sprintf(" ON max_bytes <= %d AND total_bytes <= %d AND (", sourcePageSpanByteLimit, sourcePageTraceByteLimit) + where + ") ORDER BY timestamp ASC"
 	rows, err := store.queryRows(ctx, query, append(args, args...)...)
@@ -1821,7 +1853,7 @@ func (store *oceanBaseStore) candidateSpanPage(ctx context.Context, params nativ
 	spanOffset := (params.Page - 1) * params.Limit
 	// Count and page share one storage snapshot and evaluate the JSON predicate
 	// once. Only an empty page beyond page one needs a separate count.
-	columns := nativeSpanProjection
+	columns := store.pilotStatusProjection(store.tracesTable())
 	if extra != "" {
 		columns += ", timestamp AS candidate_timestamp"
 	}
@@ -1944,7 +1976,7 @@ func dashboardLimit(params map[string]any, maxLimit int) int {
 }
 
 func logTextAttributeSQL(key string) string {
-	return `JSON_UNQUOTE(JSON_EXTRACT(attributes, '$."` + key + `"'))`
+	return `JSON_UNQUOTE(JSON_EXTRACT(` + ingest.LogQueryAttributesColumn + `, '$."` + key + `"'))`
 }
 
 func logNumberAttributeSQL(key string) string {
@@ -1952,7 +1984,7 @@ func logNumberAttributeSQL(key string) string {
 }
 
 func logTokenSumSQL(key string) string {
-	return "SUM(" + logNumberAttributeSQL(key) + ")"
+	return "SUM(" + logOptionalNumberAttributeSQL(key) + ")"
 }
 
 func (store *oceanBaseStore) tracesTable() string {

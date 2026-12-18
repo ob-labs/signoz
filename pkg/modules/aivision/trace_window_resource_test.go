@@ -3,11 +3,15 @@ package aivision
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/SigNoz/signoz/pkg/errors"
+	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/require"
 )
 
@@ -63,4 +67,53 @@ func TestTraceWindowInvalidScopeRemains400(t *testing.T) {
 	w := httptest.NewRecorder()
 	(&handler{}).writeBackendError(w, err)
 	require.Equal(t, 400, w.Code, w.Body.String())
+}
+
+func TestBackendErrorPreservesClientAndRateLimitSemantics(t *testing.T) {
+	h := &handler{logger: slog.New(slog.DiscardHandler)}
+	cases := []struct {
+		name        string
+		err         error
+		status      int
+		retryAfter  string
+		bodyMessage string
+	}{
+		{
+			name:        "database invalid datatype",
+			err:         &mysql.MySQLError{Number: 5874, Message: "invalid datatype"},
+			status:      500,
+			bodyMessage: "query failed",
+		},
+		{
+			name:        "wrapped database invalid datatype",
+			err:         errors.WrapInternalf(&mysql.MySQLError{Number: 5874, Message: "invalid datatype"}, errors.CodeInternal, "query failed"),
+			status:      500,
+			bodyMessage: "query failed",
+		},
+		{
+			name:       "rate limited",
+			err:        errors.New(errors.TypeTooManyRequests, errors.CodeInternal, "slow down").WithRetryAfter(2 * time.Second),
+			status:     429,
+			retryAfter: "2",
+		},
+		{
+			name:        "invalid input",
+			err:         errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid space_id"),
+			status:      400,
+			bodyMessage: "invalid space_id",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			h.writeBackendError(w, tc.err)
+			require.Equal(t, tc.status, w.Code, w.Body.String())
+			if tc.retryAfter != "" {
+				require.Equal(t, tc.retryAfter, w.Header().Get("Retry-After"))
+			}
+			if tc.bodyMessage != "" {
+				require.Contains(t, w.Body.String(), tc.bodyMessage)
+			}
+		})
+	}
 }

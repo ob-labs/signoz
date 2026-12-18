@@ -119,6 +119,7 @@ func ensureSchema(ctx context.Context, db *sql.DB, prefix string) error {
   scope_attributes LONGTEXT NOT NULL,
   resource_attributes LONGTEXT NOT NULL,
   attributes LONGTEXT NOT NULL,
+  `+LogQueryAttributesColumn+` LONGTEXT GENERATED ALWAYS AS (`+LogQueryAttributesExpression+`) STORED,
   payload LONGTEXT NOT NULL,
   run_id VARCHAR(255) NOT NULL DEFAULT '',
   session_id VARCHAR(255) NOT NULL DEFAULT '',
@@ -129,6 +130,7 @@ func ensureSchema(ctx context.Context, db *sql.DB, prefix string) error {
   PRIMARY KEY (org_id, space_id, log_id),
   KEY idx_log_time (timestamp),
   KEY idx_log_trace_time (org_id, trace_id, timestamp),
+  KEY idx_log_trace_span (org_id, trace_id, span_id),
   KEY idx_log_service_time (org_id, service_name, timestamp),
   KEY idx_log_space_agent_time (org_id, space_id, agent_product, timestamp),
 	KEY idx_log_space_session_time (org_id, space_id, session_id, timestamp),
@@ -206,6 +208,7 @@ func ensureSpaceSchema(ctx context.Context, db *sql.DB, prefix string) error {
 			{"idx_span_space_session_time", "org_id, space_id, session_id, timestamp"},
 		}},
 		{prefix + "_logs", "org_id, space_id, log_id", []spaceSchemaIndex{
+			{"idx_log_trace_span", "org_id, trace_id, span_id"},
 			{"idx_log_space_agent_time", "org_id, space_id, agent_product, timestamp"},
 			{"idx_log_space_session_time", "org_id, space_id, session_id, timestamp"},
 		}},

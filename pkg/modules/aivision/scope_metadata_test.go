@@ -57,15 +57,9 @@ func TestOceanBaseNativeMemoryUsesStoredInstrumentationScope(t *testing.T) {
 	}
 	db, err := sql.Open("mysql", dsn)
 	require.NoError(t, err)
-	defer db.Close()
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	prefix := fmt.Sprintf("sn_scope_%d", time.Now().UnixNano())
-	table := "`" + prefix + "_traces`"
-	_, err = db.Exec("CREATE TABLE " + table + " LIKE signoz_traces")
-	require.NoError(t, err)
-	defer func() {
-		_, dropErr := db.Exec("DROP TABLE " + table)
-		require.NoError(t, dropErr)
-	}()
+	table := createTraceQueryTables(t, db, prefix)
 	fixture := tracePageIntegrationFixture{db: db, table: table, org: "scope-test", start: time.Now()}
 	root, _ := fixture.pair("scope-space", 1)
 	root.attributes = map[string]any{"powercontext.operation.name": "prepare_context", "powercontext.operation.unit": "application", "powercontext.operation.outcome": "success"}

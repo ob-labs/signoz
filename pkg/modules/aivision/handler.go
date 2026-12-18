@@ -16,6 +16,7 @@ import (
 	"github.com/SigNoz/signoz/pkg/ingest"
 	"github.com/SigNoz/signoz/pkg/types/authtypes"
 	"github.com/SigNoz/signoz/pkg/valuer"
+	"github.com/go-sql-driver/mysql"
 )
 
 type Handler interface {
@@ -815,12 +816,25 @@ func (h *handler) writeBackendError(rw http.ResponseWriter, err error) {
 		render.Error(rw, errors.NewNotFoundf(errors.CodeNotFound, "resource not found"))
 	} else if errors.Is(err, context.DeadlineExceeded) {
 		render.Error(rw, errors.New(errors.TypeTimeout, errors.CodeTimeout, "query timed out"))
-	} else if message := err.Error(); strings.Contains(message, "unsupported") || strings.Contains(message, "must ") || strings.Contains(message, "invalid") || strings.Contains(message, "exceeds") || strings.Contains(message, "requires") {
+	} else if errors.Ast(err, errors.TypeTooManyRequests) || errors.Ast(err, errors.TypeInvalidInput) {
+		render.Error(rw, err)
+	} else if message := err.Error(); !isDatabaseError(err) && (strings.Contains(message, "unsupported") || strings.Contains(message, "must ") || strings.Contains(message, "invalid") || strings.Contains(message, "exceeds") || strings.Contains(message, "requires")) {
 		render.Error(rw, errors.NewInvalidInputf(errors.CodeInvalidInput, "%s", message))
 	} else {
 		h.logger.Error("AI Vision query failed", "error", err)
 		render.Error(rw, errors.NewInternalf(errors.CodeInternal, "query failed"))
 	}
+}
+
+func isDatabaseError(err error) bool {
+	var databaseError *mysql.MySQLError
+	if errors.As(err, &databaseError) {
+		return true
+	}
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "invalid datatype") ||
+		strings.Contains(message, "error 5874") ||
+		strings.Contains(message, "(hy000)")
 }
 
 func decodeJSON(request *http.Request, target any) error {
