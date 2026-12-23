@@ -42,7 +42,13 @@ func TestOTLPStorageFailureRetryClassification(t *testing.T) {
 				defer db.Close()
 				ep := &endpoint{db: db, cfg: Config{InternalKey: "test-key", OrgID: "org", TablePrefix: "test", MaxBodyBytes: 1 << 20}, logger: testLogger(), tracesTable: "`test_traces`", logsTable: "`test_logs`"}
 				// Begin errors are guaranteed to occur before any raw write.
-				mock.ExpectBegin().WillReturnError(fmt.Errorf("driver: %w", tc.err))
+				attempts := 1
+				if signal == "traces" && tc.status == 503 {
+					attempts = 3
+				}
+				for range attempts {
+					mock.ExpectBegin().WillReturnError(fmt.Errorf("driver: %w", tc.err))
+				}
 				w := callStorageTestHandler(t, ep, signal)
 				require.Equal(t, tc.status, w.Code, w.Body.String())
 				if tc.status == 503 {
@@ -69,6 +75,7 @@ func callStorageTestHandler(t *testing.T, ep *endpoint, signal string) *httptest
 	r := httptest.NewRequest(http.MethodPost, "/v1/"+signal, bytes.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set(internalKeyHeader, "test-key")
+	r.Header.Set(diagnosisModeHeader, diagnosisSplit)
 	w := httptest.NewRecorder()
 	if signal == "traces" {
 		ep.handleTraces(w, r)
@@ -83,9 +90,11 @@ func TestOTLPTraceLockTimeoutRollsBackBeforeRetry(t *testing.T) {
 	require.NoError(t, err)
 	defer db.Close()
 	ep := &endpoint{db: db, cfg: Config{InternalKey: "test-key", OrgID: "org", TablePrefix: "test", MaxBodyBytes: 1 << 20}, logger: testLogger(), tracesTable: "`test_traces`"}
-	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT enabled,generation,schema_version").WillReturnError(&mysql.MySQLError{Number: 1205})
-	mock.ExpectRollback()
+	for range 3 {
+		mock.ExpectBegin()
+		mock.ExpectQuery("SELECT enabled,generation,schema_version").WillReturnError(&mysql.MySQLError{Number: 1205})
+		mock.ExpectRollback()
+	}
 	w := callStorageTestHandler(t, ep, "traces")
 	require.Equal(t, 503, w.Code, w.Body.String())
 	require.Equal(t, "1", w.Header().Get("Retry-After"))
@@ -112,6 +121,7 @@ func TestOTLPInvalidDataDoesNotBecomeRetryable(t *testing.T) {
 		r := httptest.NewRequest(http.MethodPost, "/", bytes.NewBufferString("invalid json"))
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set(internalKeyHeader, "test-key")
+		r.Header.Set(diagnosisModeHeader, diagnosisSplit)
 		w := httptest.NewRecorder()
 		handler(w, r)
 		require.Equal(t, 400, w.Code)

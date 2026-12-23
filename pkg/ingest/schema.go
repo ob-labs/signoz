@@ -19,6 +19,54 @@ func spansTable(prefix string) string   { return tableName(prefix, "traces") }
 func logsTable(prefix string) string    { return tableName(prefix, "logs") }
 func metricsTable(prefix string) string { return tableName(prefix, "metric_samples") }
 
+const spanTableColumns = `(
+  org_id VARCHAR(255) NOT NULL DEFAULT 'default',
+  space_id VARCHAR(255) NOT NULL DEFAULT '',
+  timestamp BIGINT UNSIGNED NOT NULL,
+  trace_id VARCHAR(32) NOT NULL,
+  span_id VARCHAR(16) NOT NULL,
+  parent_span_id VARCHAR(16) NOT NULL DEFAULT '',
+  trace_state TEXT,
+  flags BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  span_name VARCHAR(512) NOT NULL,
+  span_kind VARCHAR(32) NOT NULL,
+  service_name VARCHAR(255) NOT NULL DEFAULT '',
+  start_time_unix_nano BIGINT UNSIGNED NOT NULL,
+  end_time_unix_nano BIGINT UNSIGNED NOT NULL,
+  duration_nano BIGINT UNSIGNED NOT NULL,
+  status_code SMALLINT NOT NULL DEFAULT 0,
+  status_message TEXT,
+  resource_schema_url VARCHAR(512) NOT NULL DEFAULT '',
+  scope_schema_url VARCHAR(512) NOT NULL DEFAULT '',
+  scope_name VARCHAR(255) NOT NULL DEFAULT '',
+  scope_version VARCHAR(255) NOT NULL DEFAULT '',
+  scope_attributes LONGTEXT NOT NULL,
+  resource_attributes LONGTEXT NOT NULL,
+  attributes LONGTEXT NOT NULL,
+  events LONGTEXT NOT NULL,
+  links LONGTEXT NOT NULL,
+  payload LONGTEXT NOT NULL,
+  run_id VARCHAR(255) NOT NULL DEFAULT '',
+  session_id VARCHAR(255) NOT NULL DEFAULT '',
+  user_id VARCHAR(255) NOT NULL DEFAULT '',
+  agent_product VARCHAR(255) NOT NULL DEFAULT '',
+  agent_name VARCHAR(255) NOT NULL DEFAULT '',
+  updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
+  PRIMARY KEY (org_id, space_id, trace_id, span_id)`
+
+const diagnosisTableDDL = `CREATE TABLE %s ` + spanTableColumns + `,
+  KEY idx_diagnosis_scope_time (org_id, space_id, timestamp),
+  KEY idx_diagnosis_time (timestamp)
+) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`
+
+const spanTableDDL = `CREATE TABLE IF NOT EXISTS %s ` + spanTableColumns + `,
+  KEY idx_span_start (timestamp),
+  KEY idx_span_service_time (org_id, service_name, timestamp),
+  KEY idx_span_space_agent_time (org_id, space_id, agent_product, timestamp),
+	KEY idx_span_space_session_time (org_id, space_id, session_id, timestamp),
+  KEY idx_span_run_time (org_id, run_id, timestamp)
+) DEFAULT CHARSET=utf8mb4`
+
 func ensureSchema(ctx context.Context, db *sql.DB, prefix string) error {
 	statements := []string{
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
@@ -54,46 +102,7 @@ func ensureSchema(ctx context.Context, db *sql.DB, prefix string) error {
   PRIMARY KEY (id),
   KEY idx_media_original_scope (org_id, space_id, trace_id, span_id)
 ) DEFAULT CHARSET=utf8mb4`, tableName(prefix, "trace_media_original")),
-		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
-  org_id VARCHAR(255) NOT NULL DEFAULT 'default',
-  space_id VARCHAR(255) NOT NULL DEFAULT '',
-  timestamp BIGINT UNSIGNED NOT NULL,
-  trace_id VARCHAR(32) NOT NULL,
-  span_id VARCHAR(16) NOT NULL,
-  parent_span_id VARCHAR(16) NOT NULL DEFAULT '',
-  trace_state TEXT,
-  flags BIGINT UNSIGNED NOT NULL DEFAULT 0,
-  span_name VARCHAR(512) NOT NULL,
-  span_kind VARCHAR(32) NOT NULL,
-  service_name VARCHAR(255) NOT NULL DEFAULT '',
-  start_time_unix_nano BIGINT UNSIGNED NOT NULL,
-  end_time_unix_nano BIGINT UNSIGNED NOT NULL,
-  duration_nano BIGINT UNSIGNED NOT NULL,
-  status_code SMALLINT NOT NULL DEFAULT 0,
-  status_message TEXT,
-  resource_schema_url VARCHAR(512) NOT NULL DEFAULT '',
-  scope_schema_url VARCHAR(512) NOT NULL DEFAULT '',
-  scope_name VARCHAR(255) NOT NULL DEFAULT '',
-  scope_version VARCHAR(255) NOT NULL DEFAULT '',
-  scope_attributes LONGTEXT NOT NULL,
-  resource_attributes LONGTEXT NOT NULL,
-  attributes LONGTEXT NOT NULL,
-  events LONGTEXT NOT NULL,
-  links LONGTEXT NOT NULL,
-  payload LONGTEXT NOT NULL,
-  run_id VARCHAR(255) NOT NULL DEFAULT '',
-  session_id VARCHAR(255) NOT NULL DEFAULT '',
-  user_id VARCHAR(255) NOT NULL DEFAULT '',
-  agent_product VARCHAR(255) NOT NULL DEFAULT '',
-  agent_name VARCHAR(255) NOT NULL DEFAULT '',
-  updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6),
-  PRIMARY KEY (org_id, space_id, trace_id, span_id),
-  KEY idx_span_start (timestamp),
-  KEY idx_span_service_time (org_id, service_name, timestamp),
-  KEY idx_span_space_agent_time (org_id, space_id, agent_product, timestamp),
-	KEY idx_span_space_session_time (org_id, space_id, session_id, timestamp),
-  KEY idx_span_run_time (org_id, run_id, timestamp)
-) DEFAULT CHARSET=utf8mb4`, spansTable(prefix)),
+		fmt.Sprintf(spanTableDDL, spansTable(prefix)),
 		fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
   org_id VARCHAR(255) NOT NULL DEFAULT 'default',
   space_id VARCHAR(255) NOT NULL DEFAULT '',

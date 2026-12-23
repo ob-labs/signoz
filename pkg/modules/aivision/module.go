@@ -14,6 +14,7 @@ import (
 	"math"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/SigNoz/signoz/pkg/factory"
@@ -45,6 +46,7 @@ type oceanBaseStore struct {
 	db                         *sql.DB
 	sessionTokenGeneratedReady bool
 	traceDeletionEnabled       bool
+	noMixedDiagnosisSpans      func() bool
 	telemetryStore             telemetrystore.TelemetryStore
 	querier                    querier.Querier
 	cfg                        config
@@ -55,13 +57,31 @@ func NewModule(settings factory.ProviderSettings, store telemetrystore.Telemetry
 	if provider, ok := store.(interface{ SQLDB() *sql.DB }); ok {
 		db = provider.SQLDB()
 	}
+	// Only offline migration adds locations. Probe once on the first diagnosis
+	// read, after schema initialization. Keep the SQL exclusion on any error.
+	noMixedDiagnosisSpans := sync.OnceValue(func() bool {
+		if db == nil {
+			return false
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		var present bool
+		table := telemetryTable(cfg.OceanBase.TablePrefix, "diagnosis_mixed")
+		err := db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM "+table+" WHERE span_id <> '')").Scan(&present)
+		return err == nil && !present
+	})
 	return &Module{
 		logger: settings.Logger,
-		store: &oceanBaseStore{db: db, telemetryStore: store, querier: q, traceDeletionEnabled: strings.TrimSpace(os.Getenv("AIVISION_TRACE_DELETION_EPOCH")) != "", cfg: config{
-			Enabled: cfg.Provider == "oceanbase", TablePrefix: cfg.OceanBase.TablePrefix,
-			MaxLimit: cfg.OceanBase.MaxResultRows, MaxQueryRange: cfg.OceanBase.MaxQueryRange,
-			QueryTimeout: cfg.OceanBase.QueryTimeout,
-		}},
+		store: &oceanBaseStore{
+			db: db, telemetryStore: store, querier: q,
+			traceDeletionEnabled:  strings.TrimSpace(os.Getenv("AIVISION_TRACE_DELETION_EPOCH")) != "",
+			noMixedDiagnosisSpans: noMixedDiagnosisSpans,
+			cfg: config{
+				Enabled: cfg.Provider == "oceanbase", TablePrefix: cfg.OceanBase.TablePrefix,
+				MaxLimit: cfg.OceanBase.MaxResultRows, MaxQueryRange: cfg.OceanBase.MaxQueryRange,
+				QueryTimeout: cfg.OceanBase.QueryTimeout,
+			},
+		},
 	}
 }
 

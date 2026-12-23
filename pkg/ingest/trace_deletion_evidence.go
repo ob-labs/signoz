@@ -110,12 +110,11 @@ func (s traceDeletionStore) purgeEvidence(ctx context.Context, tx *sql.Tx, artif
 func (s traceDeletionStore) purgeEvidenceSpan(ctx context.Context, tx *sql.Tx, artifact traceEvidenceArtifact, targets map[traceDeletionSource]bool) (bool, error) {
 	key := artifact.trace
 	values := []any{key.OrgID, key.SpaceID, key.TraceID, key.OrgID, key.SpaceID, key.TraceID, artifact.span}
-	// A regular span can replace a derived span at the same storage key.
-	// The current scoped row must still have verified matching lineage.
-	var attrs, resource string
-	err := tx.QueryRowContext(ctx, "SELECT attributes,resource_attributes FROM "+s.table("traces")+" WHERE "+storedEvidenceSpanWhere+" FOR UPDATE", values...).Scan(&attrs, &resource)
+	table := diagnosisOutputsTable(s.prefix)
+	var attrs, resource, payload string
+	err := tx.QueryRowContext(ctx, "SELECT attributes,resource_attributes,payload FROM "+table+" WHERE "+storedEvidenceSpanWhere+" FOR UPDATE", values...).Scan(&attrs, &resource, &payload)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		return false, errTraceNotDeletable
 	}
 	if err != nil {
 		return false, err
@@ -129,12 +128,30 @@ func (s traceDeletionStore) purgeEvidenceSpan(ctx context.Context, tx *sql.Tx, a
 		return false, err
 	}
 	if !slices.ContainsFunc(refs, func(ref traceDeletionSource) bool { return targets[ref] }) {
-		return false, nil
+		return false, errTraceNotDeletable
 	}
-	if _, err = tx.ExecContext(ctx, "DELETE FROM "+s.table("traces")+" WHERE "+storedEvidenceSpanWhere, values...); err != nil {
+	if _, err = tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE "+storedEvidenceSpanWhere, values...); err != nil {
 		return false, err
 	}
-	if emitter, ok := res[trustedDeletionAgent].(string); ok && emitter != "" {
+	mixed, err := s.mixedLocation(ctx, tx, artifact)
+	if err != nil {
+		return false, err
+	}
+	if mixed {
+		// An unrelated business row can share the physical key. Only a
+		// migrated and still identical copy is eligible for linked deletion.
+		result, err := tx.ExecContext(ctx, "DELETE FROM "+s.table("traces")+" WHERE "+storedEvidenceSpanWhere+" AND BINARY payload=BINARY ? AND BINARY attributes=BINARY ? AND BINARY resource_attributes=BINARY ?", append(values, payload, attrs, resource)...)
+		if err != nil {
+			return false, err
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			return false, errTraceNotDeletable
+		}
+		if _, err = tx.ExecContext(ctx, "DELETE FROM "+s.table("diagnosis_mixed")+" WHERE "+storedEvidenceSpanWhere, values...); err != nil {
+			return false, err
+		}
+	}
+	if emitter, ok := res[trustedDeletionAgent].(string); mixed && ok && emitter != "" {
 		mediaArgs := []any{key.OrgID, key.SpaceID, key.TraceID, artifact.span, emitter}
 		if _, err = tx.ExecContext(ctx, "INSERT INTO "+s.table(evidenceMediaDeletionTable)+" (org_id,space_id,trace_id,span_id,agent_id) VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE agent_id=VALUES(agent_id)", mediaArgs...); err != nil {
 			return false, err
@@ -146,7 +163,7 @@ func (s traceDeletionStore) purgeEvidenceSpan(ctx context.Context, tx *sql.Tx, a
 		}
 	}
 	_, err = tx.ExecContext(ctx, "DELETE FROM "+s.table(evidenceDeletionTable)+" WHERE org_id=? AND space_id=? AND artifact_trace_id=? AND artifact_span_id=?", key.OrgID, key.SpaceID, key.TraceID, artifact.span)
-	return err == nil, err
+	return mixed, err
 }
 
 func (s traceDeletionStore) hasEvidenceMediaMarker(ctx context.Context, tx *sql.Tx, scope mediaScope) (bool, error) {
@@ -180,4 +197,13 @@ func (s traceDeletionStore) refreshDeletedTraceSource(ctx context.Context, tx *s
 	// Erased sources must leave the projector queue and all coverage windows.
 	_, err := tx.ExecContext(ctx, "DELETE FROM "+src+" WHERE "+storedDeletionTraceWhere, values...)
 	return err
+}
+
+func (s traceDeletionStore) mixedLocation(ctx context.Context, tx *sql.Tx, a traceEvidenceArtifact) (bool, error) {
+	var n int
+	err := tx.QueryRowContext(ctx, "SELECT 1 FROM "+s.table("diagnosis_mixed")+" WHERE "+deletionTraceWhere+" AND span_id=? FOR UPDATE", a.trace.OrgID, a.trace.SpaceID, a.trace.TraceID, a.span).Scan(&n)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return n == 1, err
 }

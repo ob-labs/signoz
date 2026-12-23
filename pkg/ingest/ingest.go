@@ -81,6 +81,8 @@ type endpoint struct {
 	logsTable        string
 	metricsTable     string
 	logger           *slog.Logger
+	storage          diagnosisStorage
+	diagnosisKey     string
 }
 
 // AddToRouter registers the OTLP ingest routes (/v1/traces, /v1/logs,
@@ -89,15 +91,19 @@ type endpoint struct {
 // invoke it before the web catch-all is added so the OTLP routes win over the
 // frontend file server.
 func AddToRouter(router *mux.Router, cfg Config, logger *slog.Logger) error {
-	if cfg.InternalKey == "" {
-		logger.Warn("otlp ingest endpoint disabled: internal key not configured")
-		return nil
-	}
 	if cfg.TablePrefix == "" {
 		cfg.TablePrefix = defaultTablePrefix
 	}
 	if !tablePrefixPattern.MatchString(cfg.TablePrefix) {
 		return fmt.Errorf("ingest table_prefix %q must match %s", cfg.TablePrefix, tablePrefixPattern.String())
+	}
+	if cfg.InternalKey == "" {
+		logger.Warn("otlp ingest endpoint disabled: internal key not configured")
+		return nil
+	}
+	storage, key, err := configuredDiagnosisStorage(cfg.TablePrefix, cfg.InternalKey)
+	if err != nil {
+		return err
 	}
 	if cfg.MaxBodyBytes <= 0 {
 		cfg.MaxBodyBytes = defaultMaxBodyBytes
@@ -118,11 +124,7 @@ func AddToRouter(router *mux.Router, cfg Config, logger *slog.Logger) error {
 		_ = db.Close()
 		return err
 	}
-	if err := ensureSchema(context.Background(), db, cfg.TablePrefix); err != nil {
-		_ = db.Close()
-		return err
-	}
-	if err := ensureTraceDeletionSchema(context.Background(), db, cfg.TablePrefix); err != nil {
+	if err := storage.initialize(context.Background(), db); err != nil {
 		_ = db.Close()
 		return err
 	}
@@ -139,9 +141,14 @@ func AddToRouter(router *mux.Router, cfg Config, logger *slog.Logger) error {
 	if err := initializeProjectionSummaries(initCtx, db, cfg); err != nil {
 		logger.Warn("projection summaries unavailable; ingestion retained", "error", err)
 	}
-	initCancel()
 	traceDeletion := newTraceDeletionStore(db, cfg.TablePrefix, cfg.OrgID)
+	if err := traceDeletion.probeMigrationHistory(initCtx); err != nil {
+		logger.Warn("migration history probe unavailable, retaining per-request checks")
+	}
+	initCancel()
 	ep := &endpoint{
+		storage:          storage,
+		diagnosisKey:     key,
 		cfg:              cfg,
 		db:               db,
 		traceDeletion:    &traceDeletion,
@@ -152,6 +159,7 @@ func AddToRouter(router *mux.Router, cfg Config, logger *slog.Logger) error {
 		logger:           logger,
 	}
 	go ep.maintainTraceMedia()
+	router.HandleFunc("/v1/diagnosis-storage", ep.handleDiagnosisStorage).Methods(http.MethodGet)
 	router.HandleFunc("/v1/traces", ep.handleTraces).Methods(http.MethodPost)
 	router.HandleFunc("/v1/logs", ep.handleLogs).Methods(http.MethodPost)
 	router.HandleFunc("/v1/metrics", ep.handleMetrics).Methods(http.MethodPost)
@@ -220,6 +228,10 @@ func (ep *endpoint) handleTraces(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
+	if !ep.acceptsDiagnosisMode(r) {
+		ep.reportTraceFailure(w, errInvalidDiagnosis)
+		return
+	}
 	isJSON := isJSONRequest(r)
 	body, err := readBody(w, r, ep.cfg.MaxBodyBytes)
 	if err != nil {
@@ -235,17 +247,16 @@ func (ep *endpoint) handleTraces(w http.ResponseWriter, r *http.Request) {
 		traces, err = unmarshaler.UnmarshalTraces(body)
 	}
 	if err != nil {
-		http.Error(w, "decode otlp traces: "+err.Error(), http.StatusBadRequest)
+		ep.reportTraceFailure(w, errInvalidDiagnosis)
 		return
 	}
-	rows, err := buildSpanRows(traces, ep.cfg.OrgID)
+	batch, err := ep.traceBatch(traces)
 	if err != nil {
-		http.Error(w, "map otlp traces: "+err.Error(), http.StatusBadRequest)
+		ep.reportTraceFailure(w, errInvalidDiagnosis)
 		return
 	}
-	if err := ep.insertRows(r.Context(), ep.tracesTable, spanInsertColumns, spanUpsert, rows); err != nil {
-		ep.logger.Error("insert otlp traces", slog.String("err", err.Error()))
-		writeStorageError(w, "insert traces", err)
+	if err := ep.writeTraces(r.Context(), batch); err != nil {
+		ep.reportTraceFailure(w, err)
 		return
 	}
 	writeOTLPResponse(w, isJSON)
@@ -327,7 +338,14 @@ func (ep *endpoint) handleMetrics(w http.ResponseWriter, r *http.Request) {
 // The mapping is pure (build*Rows) and table/column names come from the
 // allowlisted prefix, so only placeholders reach the driver here.
 func (ep *endpoint) insertRows(ctx context.Context, table, columns, upsert string, rows [][]any) error {
-	if len(rows) == 0 {
+	return ep.insertBatch(ctx, table, columns, upsert, writeBatch{rows: rows})
+}
+
+// A trace request uses one transaction for both destinations. Lock maintenance,
+// all emitter gates and lineage keys in sorted order, then business source rows.
+// No output goes through the business media or projection paths.
+func (ep *endpoint) insertBatch(ctx context.Context, table, columns, upsert string, batch writeBatch) error {
+	if len(batch.rows) == 0 && len(batch.outputs) == 0 {
 		return nil
 	}
 	tx, err := ep.db.BeginTx(ctx, nil)
@@ -342,7 +360,7 @@ func (ep *endpoint) insertRows(ctx context.Context, table, columns, upsert strin
 			return fmt.Errorf("lock projection maintenance before raw write: %w", err)
 		}
 		tracking = enabled && !ep.cfg.ProjectionMaintenanceDisabled
-		if !tracking && generation > 0 {
+		if len(batch.rows) > 0 && !tracking && generation > 0 {
 			query := "UPDATE " + tableName(ep.cfg.TablePrefix, "projection_maintenance") + " SET enabled=FALSE,rebuild_required=TRUE WHERE id=1"
 			if ep.cfg.ProjectionMaintenanceDisabled {
 				query = "UPDATE " + tableName(ep.cfg.TablePrefix, "projection_maintenance") + " SET generation=generation+IF(enabled,1,0),enabled=FALSE,suspended=TRUE,rebuild_required=TRUE WHERE id=1"
@@ -353,14 +371,29 @@ func (ep *endpoint) insertRows(ctx context.Context, table, columns, upsert strin
 		}
 	}
 	if ep.traceDeletion != nil && (table == ep.tracesTable || table == ep.logsTable) {
-		rows, err = ep.traceDeletion.prepareWrites(ctx, tx, rows, table == ep.tracesTable, ep.cfg.OrgID)
+		batch, err = ep.traceDeletion.prepareWrites(ctx, tx, batch, table == ep.tracesTable, ep.cfg.OrgID)
 		if err != nil {
 			return err
 		}
-		if len(rows) == 0 {
+		if len(batch.rows) == 0 && len(batch.outputs) == 0 {
 			return nil
 		}
 	}
+	if len(batch.rows) > 0 {
+		if err := ep.insertRowsTx(ctx, tx, table, columns, upsert, batch.rows, tracking); err != nil {
+			return err
+		}
+	}
+	if err := insertDiagnosisOutputs(ctx, tx, ep.cfg.TablePrefix, batch.outputs); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit transaction for %s: %w", table, err)
+	}
+	return nil
+}
+
+func (ep *endpoint) insertRowsTx(ctx context.Context, tx *sql.Tx, table, columns, upsert string, rows [][]any, tracking bool) error {
 	if tracking {
 		for _, key := range traceSourceKeys(rows) {
 			if err := LockTraceSource(ctx, tx, ep.cfg.TablePrefix, key.OrgID, key.SpaceID, key.TraceID); err != nil {
@@ -369,6 +402,7 @@ func (ep *endpoint) insertRows(ctx context.Context, table, columns, upsert strin
 		}
 	}
 	if table == ep.tracesTable && columns == spanInsertColumns {
+		var err error
 		rows, err = prepareTraceMediaRows(ctx, tx, ep.cfg.TablePrefix, rows)
 		if err != nil {
 			return errors.WrapInternalf(err, errors.CodeInternal, "prepare trace media")
@@ -393,9 +427,6 @@ func (ep *endpoint) insertRows(ctx context.Context, table, columns, upsert strin
 				return err
 			}
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit transaction for %s: %w", table, err)
 	}
 	return nil
 }

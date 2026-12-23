@@ -18,6 +18,7 @@ import (
 )
 
 type nativeListParams struct {
+	DiagnosisInput    bool
 	PricingInventory  pricingWindowMode
 	ProjectionContext string
 	From              int64
@@ -301,12 +302,26 @@ func traceOutlineFields(column, alias string, scalars, environment, pricingScala
 	return outlineFields{projection, join, strings.Join(environmentClipped, " OR "), traceUpdateKeys}
 }
 
-func (store *oceanBaseStore) listTraces(ctx context.Context, orgID string, params nativeListParams) (nativeTraceListResponse, error) {
+// Filter physical spans before grouping, pagination, detail and size checks.
+// The result table alone cannot prove a business span is a migrated copy.
+func (store *oceanBaseStore) traceSelection(orgID string, params nativeListParams) (string, []any, error) {
 	where, args, err := nativeTraceWhere(orgID, params)
+	if err != nil || !params.DiagnosisInput || (store.noMixedDiagnosisSpans != nil && store.noMixedDiagnosisSpans()) {
+		return where, args, err
+	}
+	mixed := telemetryTable(store.cfg.TablePrefix, "diagnosis_mixed")
+	where += " AND NOT EXISTS (SELECT 1 FROM " + mixed + ` AS m
+		WHERE m.org_id = trace_span.org_id AND m.space_id = trace_span.space_id
+		AND m.trace_id = trace_span.trace_id AND m.span_id = trace_span.span_id AND m.span_id <> '')`
+	return where, args, nil
+}
+
+func (store *oceanBaseStore) listTraces(ctx context.Context, orgID string, params nativeListParams) (nativeTraceListResponse, error) {
+	where, args, err := store.traceSelection(orgID, params)
 	if err != nil {
 		return nativeTraceListResponse{}, err
 	}
-	countSQL := "SELECT COUNT(*) AS total_items FROM (SELECT trace_id FROM " + store.tracesTable() + " WHERE " + where + " GROUP BY trace_id) AS matching_traces"
+	countSQL := "SELECT COUNT(*) AS total_items FROM (SELECT trace_id FROM " + store.tracesTable() + " AS trace_span WHERE " + where + " GROUP BY trace_id) AS matching_traces"
 	countRows, err := store.queryRows(ctx, countSQL, args...)
 	if err != nil {
 		return nativeTraceListResponse{}, err
@@ -342,7 +357,7 @@ func (store *oceanBaseStore) listTraces(ctx context.Context, orgID string, param
 		` + outputTokenSumSQL() + ` AS output_tokens,
 		` + totalTokenSumSQL() + ` AS total_tokens,
 	COALESCE(SUM(CASE WHEN status_code = 2 THEN 1 ELSE 0 END), 0) AS error_count
-	FROM ` + store.tracesTable() + ` WHERE ` + where + `
+	FROM ` + store.tracesTable() + ` AS trace_span WHERE ` + where + `
 	GROUP BY trace_id ORDER BY ` + nativeTraceOrderBy(params.OrderBy) + ` LIMIT ? OFFSET ?`
 	queryArgs := append(append([]any{}, args...), params.Limit, offset)
 	rows, err := store.queryRows(ctx, query, queryArgs...)
@@ -362,11 +377,11 @@ func (store *oceanBaseStore) getTraceSpanCount(ctx context.Context, orgID, trace
 		return nativeTraceCountResponse{}, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid traceID")
 	}
 	params.TraceID = traceID
-	where, args, err := nativeTraceWhere(orgID, params)
+	where, args, err := store.traceSelection(orgID, params)
 	if err != nil {
 		return nativeTraceCountResponse{}, err
 	}
-	rows, err := store.queryRows(ctx, "SELECT COUNT(*) AS span_count FROM "+store.tracesTable()+" WHERE "+where, args...)
+	rows, err := store.queryRows(ctx, "SELECT COUNT(*) AS span_count FROM "+store.tracesTable()+" AS trace_span WHERE "+where, args...)
 	if err != nil {
 		return nativeTraceCountResponse{}, err
 	}
@@ -382,7 +397,7 @@ func (store *oceanBaseStore) getTraceDetail(ctx context.Context, orgID, traceID 
 		return nativeTraceDetailResponse{}, fmt.Errorf("invalid traceID")
 	}
 	params.TraceID = traceID
-	where, args, err := nativeTraceWhere(orgID, params)
+	where, args, err := store.traceSelection(orgID, params)
 	if err != nil {
 		return nativeTraceDetailResponse{}, err
 	}
@@ -403,9 +418,9 @@ func (store *oceanBaseStore) getTraceDetail(ctx context.Context, orgID, traceID 
 		// Check the whole scoped trace and fetch its bodies in one database
 		// snapshot. An over-budget trace never returns a body from storage.
 		gate := "SELECT COUNT(*) AS preview_count, SUM(" + nativeSpanSourceBytesSQL() +
-			") AS preview_bytes FROM " + source + " WHERE " + where
+			") AS preview_bytes FROM " + source + " AS trace_span WHERE " + where
 		// Resolve the row SCN against the physical table inside the join.
-		versioned := "(SELECT trace_span.*, " + nativeSpanRevision + " FROM " + source + " AS trace_span) versioned_spans"
+		versioned := "(SELECT trace_span.*, " + nativeSpanRevision + " FROM " + source + " AS trace_span) AS trace_span"
 		source = "(" + gate + ") preview_gate JOIN " + versioned +
 			fmt.Sprintf(" ON preview_count <= %d AND preview_bytes <= %d AND (", maxSpans, maxBytes) + where + ")"
 		args = append(args, args...)

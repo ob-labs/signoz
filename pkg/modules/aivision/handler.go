@@ -72,6 +72,18 @@ func (h *handler) organization(rw http.ResponseWriter, r *http.Request) (string,
 	return orgID.String(), true
 }
 
+// Only the raw trace list and detail (including count) support diagnosis
+// selection. Acknowledge the scope so an older server cannot silently serve
+// unfiltered history to a newer client.
+func (h *handler) traceParams(response http.ResponseWriter, request *http.Request) (nativeListParams, error) {
+	params, err := h.nativeParams(request)
+	if err == nil && request.URL.Query().Get("purpose") == "diagnosis_input" {
+		params.DiagnosisInput = true
+		response.Header().Set("X-AIVision-Trace-Purpose", "diagnosis_input")
+	}
+	return params, err
+}
+
 func (h *handler) Traces(response http.ResponseWriter, request *http.Request) {
 	orgID, authenticated := h.organization(response, request)
 	if !authenticated {
@@ -85,7 +97,7 @@ func (h *handler) Traces(response http.ResponseWriter, request *http.Request) {
 		methodNotAllowed(response, http.MethodGet)
 		return
 	}
-	params, err := h.nativeParams(request)
+	params, err := h.traceParams(response, request)
 	if err != nil {
 		writeAPIError(response, http.StatusBadRequest, "bad_data", err.Error())
 		return
@@ -263,7 +275,7 @@ func (h *handler) TraceDetail(response http.ResponseWriter, request *http.Reques
 		http.NotFound(response, request)
 		return
 	}
-	params, err := h.nativeParams(request)
+	params, err := h.traceParams(response, request)
 	if err != nil {
 		writeAPIError(response, http.StatusBadRequest, "bad_data", err.Error())
 		return
