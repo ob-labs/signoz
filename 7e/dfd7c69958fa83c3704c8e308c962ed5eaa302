@@ -1,0 +1,27 @@
+pkg/modules/aivision/handler.go
+  s_8ee806b515191f::t_333ddd437ae750 276-284
+pkg/modules/aivision/native.go
+  s_8ee806b515191f::t_333ddd437ae750 194-213
+  s_8ee806b515191f::t_021d2a812ef0a0 74-75,83-84,86,90-98,100-101,104-113,115-117,120-122,127-134,247-255
+  s_8ee806b515191f::t_117d82b948fd03 256
+pkg/modules/aivision/types.go
+  s_8ee806b515191f::t_333ddd437ae750 36-41
+pkg/modules/aivision/module_test.go
+  s_8ee806b515191f::t_2685658db49fa3 8,11,15,39-40,49-59,78-131
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7edfd7c69958fa83c3704c8e308c962ed5eaa302",
+  "prompts": {},
+  "sessions": {
+    "s_8ee806b515191f": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1a57f-fb18-7542-b1e4-399633467ad0",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "chuixue <2960494764@qq.com>"
+    }
+  }
+}

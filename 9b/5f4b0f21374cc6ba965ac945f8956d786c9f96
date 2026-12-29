@@ -1,0 +1,20 @@
+pkg/modules/aivision/read_model.go
+  h_84b25c2fba2fa1 1185
+pkg/modules/aivision/trace_page.go
+  h_84b25c2fba2fa1 168,792-801
+pkg/modules/aivision/trace_page_memory_test.go
+  h_84b25c2fba2fa1 51-67
+pkg/modules/aivision/trace_window.go
+  h_84b25c2fba2fa1 16,51
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9b5f4b0f21374cc6ba965ac945f8956d786c9f96",
+  "prompts": {},
+  "humans": {
+    "h_84b25c2fba2fa1": {
+      "author": "chuixue <2960494764@qq.com>"
+    }
+  }
+}
