@@ -78,11 +78,15 @@ type traceDeletionInput struct {
 type traceDeletionResult struct {
 	Phase   string                `json:"phase"`
 	Sources []traceDeletionSource `json:"sources"`
+	// Only /state for the currently active command may authorize a scoped
+	// diagnosis gate. Sources alone do not include absent requested IDs.
+	RequestID string   `json:"request_id,omitempty"`
+	TraceIDs  []string `json:"trace_ids,omitempty"`
 }
 
 type traceDeletionCommand struct {
 	traceDeletionResult
-	TraceIDs []string
+	requested []string
 }
 
 type traceDeletionStore struct {
@@ -120,7 +124,8 @@ func ensureTraceDeletionSchema(ctx context.Context, db *sql.DB, prefix string) e
 		{agentDeletionTable, `org_id VARBINARY(255) NOT NULL, space_id VARBINARY(255) NOT NULL, agent_id VARBINARY(255) NOT NULL,
  gate_request VARBINARY(128) NOT NULL DEFAULT '', PRIMARY KEY(org_id,space_id,agent_id)`},
 		{writerDeletionTable, `org_id VARBINARY(255) NOT NULL, space_id VARBINARY(255) NOT NULL, agent_id VARBINARY(255) NOT NULL,
- writer_id VARBINARY(128) NOT NULL, released BOOLEAN NOT NULL DEFAULT FALSE, PRIMARY KEY(org_id,space_id,agent_id,writer_id), KEY idx_active(org_id,space_id,agent_id,released)`},
+ writer_id VARBINARY(128) NOT NULL, released BOOLEAN NOT NULL DEFAULT FALSE, trace_ids TEXT NULL,
+ PRIMARY KEY(org_id,space_id,agent_id,writer_id), KEY idx_active(org_id,space_id,agent_id,released)`},
 		{commandDeletionTable, `org_id VARBINARY(255) NOT NULL, space_id VARBINARY(255) NOT NULL, agent_id VARBINARY(255) NOT NULL,
  request_id VARBINARY(128) NOT NULL, actor_key_id VARBINARY(255) NOT NULL, phase VARCHAR(16) NOT NULL,
  trace_ids LONGTEXT NOT NULL, sources LONGTEXT NOT NULL, created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
@@ -143,7 +148,7 @@ func ensureTraceDeletionSchema(ctx context.Context, db *sql.DB, prefix string) e
 			return errors.WrapInternalf(err, errors.CodeInternal, "create %s", table.name)
 		}
 	}
-	return nil
+	return ensureWriterScopeColumn(ctx, db, prefix)
 }
 
 func (s traceDeletionStore) table(name string) string { return tableName(s.prefix, name) }
@@ -341,7 +346,7 @@ func (s traceDeletionStore) selectOwned(ctx context.Context, tx *sql.Tx, a delet
 		return nil, err
 	}
 	var statistics []string
-	for _, table := range []string{"trace_statistics", "call_statistics"} {
+	for _, table := range append([]string{"trace_statistics", "call_statistics"}, bodyTrialTables...) {
 		if optional[table] {
 			statistics = append(statistics, table)
 		}
@@ -391,7 +396,7 @@ func (s traceDeletionStore) loadCommand(ctx context.Context, tx *sql.Tx, input t
 	if err != nil {
 		return command, err
 	}
-	if err = json.Unmarshal([]byte(ids), &command.TraceIDs); err != nil {
+	if err = json.Unmarshal([]byte(ids), &command.requested); err != nil {
 		return command, err
 	}
 	err = json.Unmarshal([]byte(sources), &command.Sources)
@@ -426,6 +431,7 @@ func (s traceDeletionStore) setCommandPhase(ctx context.Context, tx *sql.Tx, inp
 
 func (s traceDeletionStore) resolve(ctx context.Context, tx *sql.Tx, input traceDeletionInput) (traceDeletionResult, error) {
 	result := traceDeletionResult{Phase: "open", Sources: []traceDeletionSource{}}
+	fences := make(map[deletionAgent]traceFence)
 	for _, id := range input.TraceIDs {
 		key := traceSourceKey{input.Org, input.Space, id}
 		ownership, err := s.readOwnership(ctx, tx, key, false)
@@ -440,11 +446,15 @@ func (s traceDeletionStore) resolve(ctx context.Context, tx *sql.Tx, input trace
 			continue
 		}
 		source := traceDeletionSource{deletionAgent{input.Org, input.Space, agent}, id, ownership.SourceID}
-		gate, err := s.readGate(ctx, tx, source.deletionAgent)
-		if err != nil {
-			return result, err
+		gate, ok := fences[source.deletionAgent]
+		if !ok {
+			gate, err = s.traceFence(ctx, tx, source.deletionAgent, false)
+			if err != nil {
+				return result, err
+			}
+			fences[source.deletionAgent] = gate
 		}
-		if gate != "" {
+		if gate.blocks(id) {
 			return result, errTraceDeletionBusy
 		}
 		result.Sources = append(result.Sources, source)
@@ -453,12 +463,13 @@ func (s traceDeletionStore) resolve(ctx context.Context, tx *sql.Tx, input trace
 }
 
 func (s traceDeletionStore) optionalPurgeTables(ctx context.Context, tx *sql.Tx) (map[string]bool, error) {
-	names := []string{"trace_sources", "trace_projections", "trace_statistics", "call_statistics"}
+	names := []string{"trace_sources", "trace_projections", "trace_statistics", "call_statistics", w1TraceTable, w1SpanTable}
+	names = append(names, bodyTrialTables...)
 	args := make([]any, 0, len(names))
 	for _, name := range names {
 		args = append(args, s.prefix+"_"+name)
 	}
-	rows, err := tx.QueryContext(ctx, "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (?,?,?,?)", args...)
+	rows, err := tx.QueryContext(ctx, "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ("+strings.TrimSuffix(strings.Repeat("?,", len(names)), ",")+")", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -469,9 +480,23 @@ func (s traceDeletionStore) optionalPurgeTables(ctx context.Context, tx *sql.Tx)
 		if err = rows.Scan(&name); err != nil {
 			return nil, err
 		}
-		optional[strings.TrimPrefix(name, s.prefix+"_")] = true
+		for _, suffix := range names {
+			if strings.EqualFold(name, s.prefix+"_"+suffix) {
+				if optional[suffix] {
+					return nil, errTraceDeletionUnavailable
+				}
+				optional[suffix] = true
+				break
+			}
+		}
 	}
-	return optional, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if optional[bodyBlocks] != optional[bodyViews] || optional[bodyBlocks+"_day"] != optional[bodyViews+"_day"] {
+		return nil, errTraceDeletionUnavailable
+	}
+	return optional, nil
 }
 
 func (s traceDeletionStore) purge(ctx context.Context, tx *sql.Tx, sources []traceDeletionSource, artifacts []traceEvidenceArtifact) error {
@@ -488,11 +513,14 @@ func (s traceDeletionStore) purge(ctx context.Context, tx *sql.Tx, sources []tra
 		if _, err := tx.ExecContext(ctx, "INSERT INTO "+s.table(markerDeletionTable)+" (org_id,space_id,trace_id,agent_id) VALUES (?,?,?,?) ON DUPLICATE KEY UPDATE agent_id=VALUES(agent_id)", append(values, source.Agent)...); err != nil {
 			return err
 		}
+		if err := s.purgeBodyCopies(ctx, tx, optional, key, "", &source); err != nil {
+			return err
+		}
 		// Use the current trace predicate at mutation, not log_id alone. If an
 		// upsert moved a log to another Trace while we were planning, leave it there.
-		for _, name := range []string{"traces", "logs", "trace_media", "trace_media_original", "trace_projections", "trace_statistics", "call_statistics"} {
+		for _, name := range []string{"traces", "logs", "trace_media", "trace_media_original", "trace_projections", "trace_statistics", "call_statistics", w1TraceTable, w1SpanTable} {
 			switch name {
-			case "trace_projections", "trace_statistics", "call_statistics":
+			case "trace_projections", "trace_statistics", "call_statistics", w1TraceTable, w1SpanTable:
 				if !optional[name] {
 					continue
 				}
@@ -535,10 +563,23 @@ func (s traceDeletionStore) transition(ctx context.Context, tx *sql.Tx, op strin
 	}
 	if op == "gate" {
 		gate, err := s.readGate(ctx, tx, in.deletionAgent)
-		if err == nil && gate != "" {
-			err = errTraceDeletionBusy
+		if err != nil || gate == "" {
+			return result, err
 		}
-		return result, err
+		// The collector checks a whole envelope. A disjoint row can proceed
+		// to the authoritative per-row checks in the write transaction.
+		if len(in.TraceIDs) > 0 {
+			fence, err := s.fenceForCommand(ctx, tx, in.deletionAgent, gate, false)
+			if err != nil {
+				return result, err
+			}
+			for _, id := range in.TraceIDs {
+				if !fence.blocks(id) {
+					return result, nil
+				}
+			}
+		}
+		return result, errTraceDeletionBusy
 	}
 	gate, err := s.lockGate(ctx, tx, in.deletionAgent)
 	if err != nil {
@@ -546,21 +587,9 @@ func (s traceDeletionStore) transition(ctx context.Context, tx *sql.Tx, op strin
 	}
 	switch op {
 	case "admit":
-		if gate != "" {
-			return result, errTraceDeletionBusy
-		}
-		_, err = tx.ExecContext(ctx, "INSERT INTO "+s.table(writerDeletionTable)+" (org_id,space_id,agent_id,writer_id) VALUES (?,?,?,?) ON DUPLICATE KEY UPDATE writer_id=VALUES(writer_id)", append(in.args(), in.WriterID)...)
-		if err != nil {
-			return result, err
-		}
-		var released bool
-		err = tx.QueryRowContext(ctx, "SELECT released FROM "+s.table(writerDeletionTable)+" WHERE "+deletionAgentWhere+" AND writer_id=?", append(in.args(), in.WriterID)...).Scan(&released)
-		if err == nil && released {
-			err = errTraceDeletionBusy
-		}
-		return result, err
+		return result, s.admitWriter(ctx, tx, in, gate)
 	case "release":
-		_, err = tx.ExecContext(ctx, "INSERT INTO "+s.table(writerDeletionTable)+" (org_id,space_id,agent_id,writer_id,released) VALUES (?,?,?,?,TRUE) ON DUPLICATE KEY UPDATE released=TRUE", append(in.args(), in.WriterID)...)
+		_, err = tx.ExecContext(ctx, "INSERT INTO "+s.table(writerDeletionTable)+" (org_id,space_id,agent_id,writer_id,released) VALUES (?,?,?,?,TRUE) ON DUPLICATE KEY UPDATE released=TRUE,trace_ids=NULL", append(in.args(), in.WriterID)...)
 		return result, err
 	case "state":
 		if in.RequestID == "" {
@@ -570,6 +599,9 @@ func (s traceDeletionStore) transition(ctx context.Context, tx *sql.Tx, op strin
 			return result, nil
 		}
 		command, err := s.loadCommand(ctx, tx, in)
+		if err == nil && in.RequestID == gate && (command.Phase == "prepared" || command.Phase == "committed") && canonicalStoredTraceIDs(command.requested) {
+			command.RequestID, command.TraceIDs = in.RequestID, command.requested
+		}
 		return command.traceDeletionResult, err
 	}
 	command, err := s.loadCommand(ctx, tx, in)
@@ -581,7 +613,7 @@ func (s traceDeletionStore) transition(ctx context.Context, tx *sql.Tx, op strin
 			if command.Phase == deletionRejectedBusy || command.Phase == deletionRejectedScope {
 				return command.traceDeletionResult, nil
 			}
-			if !slices.Equal(command.TraceIDs, in.TraceIDs) {
+			if !slices.Equal(command.requested, in.TraceIDs) {
 				return result, errTraceDeletionInvalid
 			}
 			return command.traceDeletionResult, nil
@@ -592,13 +624,12 @@ func (s traceDeletionStore) transition(ctx context.Context, tx *sql.Tx, op strin
 		if gate != "" {
 			return s.rejectBegin(ctx, tx, in, deletionRejectedBusy)
 		}
-		var writer string
-		err = tx.QueryRowContext(ctx, "SELECT writer_id FROM "+s.table(writerDeletionTable)+" WHERE "+deletionAgentWhere+" AND released=FALSE LIMIT 1", in.args()...).Scan(&writer)
-		if err == nil {
-			return s.rejectBegin(ctx, tx, in, deletionRejectedBusy)
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
+		busy, err := s.writerConflict(ctx, tx, in)
+		if err != nil {
 			return result, err
+		}
+		if busy {
+			return s.rejectBegin(ctx, tx, in, deletionRejectedBusy)
 		}
 		sources, err := s.selectOwned(ctx, tx, in.deletionAgent, in.TraceIDs, nil)
 		if errors.Is(err, errTraceNotDeletable) {
@@ -635,7 +666,7 @@ func (s traceDeletionStore) transition(ctx context.Context, tx *sql.Tx, op strin
 		for _, artifact := range artifacts {
 			artifactKeys = append(artifactKeys, artifact.trace)
 		}
-		selected, err := s.selectOwned(ctx, tx, in.deletionAgent, command.TraceIDs, artifactKeys)
+		selected, err := s.selectOwned(ctx, tx, in.deletionAgent, command.requested, artifactKeys)
 		if err != nil {
 			return result, err
 		}

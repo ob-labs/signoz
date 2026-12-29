@@ -45,15 +45,12 @@ func projectionMaintenanceTable(prefix string) (string, error) {
 	return tableName(prefix, "projection_maintenance"), nil
 }
 
-func projectionMaintenanceState(ctx context.Context, tx *sql.Tx, prefix string, lock bool) (bool, int64, error) {
+func projectionMaintenanceState(ctx context.Context, tx *sql.Tx, prefix string, clause string) (bool, int64, error) {
 	table, err := projectionMaintenanceTable(prefix)
 	if err != nil {
 		return false, 0, err
 	}
-	query := "SELECT enabled,generation,schema_version FROM " + table + " WHERE id=1"
-	if lock {
-		query += " FOR UPDATE"
-	}
+	query := "SELECT enabled,generation,schema_version FROM " + table + " WHERE id=1" + clause
 	var enabled bool
 	var generation int64
 	var version int
@@ -69,10 +66,10 @@ func projectionMaintenanceState(ctx context.Context, tx *sql.Tx, prefix string, 
 }
 
 func ReadProjectionMaintenance(ctx context.Context, tx *sql.Tx, prefix string) (bool, int64, error) {
-	return projectionMaintenanceState(ctx, tx, prefix, false)
+	return projectionMaintenanceState(ctx, tx, prefix, "")
 }
 func LockProjectionMaintenance(ctx context.Context, tx *sql.Tx, prefix string) (bool, int64, error) {
-	return projectionMaintenanceState(ctx, tx, prefix, true)
+	return projectionMaintenanceState(ctx, tx, prefix, " FOR UPDATE")
 }
 
 func ensureProjectionMaintenanceControl(ctx context.Context, db *sql.DB, prefix string) error {

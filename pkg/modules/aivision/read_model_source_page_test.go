@@ -191,3 +191,106 @@ func TestSourcePageRawSizeGuardPrecedesJSONConstruction(t *testing.T) {
 	require.Equal(t, readModelUnsupported("source_trace_payload_limit"), result)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
+
+func TestMetadataSnapshotStripsBodiesInSQLBeforeMaterializingTrace(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	cfg := config{Enabled: true, QueryTimeout: time.Second, TablePrefix: "test"}
+	h := &handler{backend: &oceanBaseStore{db: db, cfg: cfg}, cfg: cfg, logger: slog.Default()}
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT enabled,generation,schema_version").WillReturnRows(sqlmock.NewRows([]string{"enabled", "generation", "schema_version"}).AddRow(true, 7, 1))
+	mock.ExpectQuery("SELECT source_revision,min_timestamp,max_timestamp,user_id,agent_product,scope_valid").
+		WithArgs(supplementTestOrg, supplementTestOrg, "space", "space", "abc", "abc").
+		WillReturnRows(sqlmock.NewRows([]string{"revision", "min", "max", "user", "product", "valid"}).AddRow(4, 100, 200, "owner", "product", true))
+	mock.ExpectQuery(`SELECT COUNT.*SUM.*OCTET_LENGTH.*MAX.*OCTET_LENGTH`).
+		WillReturnRows(sqlmock.NewRows([]string{"count", "bytes", "max"}).AddRow(1, 80<<20, 80<<20))
+	mock.ExpectQuery(`SELECT COUNT.*JSON_REMOVE.*gen_ai.output.messages.*JSON_REMOVE.*attributes.*gen_ai.output.messages`).
+		WillReturnRows(sqlmock.NewRows([]string{"count", "bytes", "max"}).AddRow(1, 7000, 7000))
+	mock.ExpectQuery(`SELECT trace_id,.*JSON_REMOVE.* AS attributes,.*JSON_REMOVE.* AS payload.*ORDER BY`).
+		WillReturnRows(sqlmock.NewRows([]string{"trace_id", "span_id", "attributes", "payload", "resource_attributes", "status_code"}).
+			AddRow("abc", "001", `{"gen_ai.usage.input_tokens":42}`, `{"attributes":{"langfuse.trace.name":"historical"}}`, `{"aivision.agent.id":"agent"}`, 0))
+	mock.ExpectCommit()
+	r := httptest.NewRequest(http.MethodGet, "/api/v1/ai-vision/traces/read-model/snapshot?space_id=space&trace_id=abc&metadata_only=true", nil)
+	r = r.WithContext(authtypes.NewContextWithClaims(r.Context(), authtypes.Claims{OrgID: supplementTestOrg}))
+	w := httptest.NewRecorder()
+	h.ReadModel(w, r)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Contains(t, w.Body.String(), `"contract":"native-trace-source-metadata-v2"`)
+	require.Contains(t, w.Body.String(), `"body_unavailable":true`)
+	require.Contains(t, w.Body.String(), `"gen_ai.usage.input_tokens":42`)
+	require.Contains(t, w.Body.String(), `"langfuse.trace.name":"historical"`)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestOnlyConfirmedNonPageableMetadataRefusalsReachWriter(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		count, size   int
+		record, write bool
+	}{
+		{"read only", 1, traceWindowSourceByteLimit + 1, false, false},
+		{"pageable despite compact limit", 1, 24 << 20, true, false},
+		{"raw and compact over budget", 1, 48 << 20, true, true},
+		{"span count", 100001, 1 << 20, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+			expectSourcePageFence(mock, 4, 7, true)
+			mock.ExpectQuery("SELECT COUNT.*SUM.*OCTET_LENGTH").WillReturnRows(sqlmock.NewRows([]string{"count", "bytes", "max"}).AddRow(tc.count, tc.size, tc.size))
+			if tc.count == 1 && tc.size <= traceWindowSourceByteLimit {
+				mock.ExpectQuery("SELECT COUNT.*JSON_REMOVE").WillReturnRows(sqlmock.NewRows([]string{"count", "bytes", "max"}).AddRow(1, tc.size, tc.size))
+			}
+			if tc.write {
+				mock.ExpectCommit()
+				mock.ExpectBegin()
+				mock.ExpectQuery("SELECT COLUMN_TYPE,IS_NULLABLE").WithArgs("test_trace_sources", "summary_limit_v1").WillReturnRows(sqlmock.NewRows([]string{"type", "nullable", "default", "extra", "expression"}).AddRow("varchar(96)", "YES", nil, "", ""))
+				mock.ExpectQuery("SELECT enabled,generation,schema_version.*FOR UPDATE").WillReturnRows(sqlmock.NewRows([]string{"enabled", "generation", "version"}).AddRow(true, 7, 1))
+				mock.ExpectQuery("SELECT summary_limit_v1 .*FOR UPDATE").WithArgs("org", "space", "abc", "org", "space", "abc", 4).WillReturnRows(sqlmock.NewRows([]string{"marker"}).AddRow(nil))
+				mock.ExpectExec("UPDATE .* SET summary_limit_v1=").WithArgs("7:4", "org", "space", "abc", "org", "space", "abc", 4).WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectCommit()
+			} else {
+				mock.ExpectRollback()
+			}
+			value, err := s.readSourceSnapshot(context.Background(), "org", "space", "abc", true, tc.record)
+			require.NoError(t, err)
+			require.Equal(t, readModelUnsupported("source_metadata_payload_limit"), value)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+func TestMetadataSnapshotFailsBeforeSpanReadWithoutScopeOrBudget(t *testing.T) {
+	for _, tc := range []struct {
+		reason  string
+		valid   bool
+		raw     int
+		compact int
+	}{
+		{"source_scope_unprojectable", false, 0, 0},
+		{"source_metadata_payload_limit", true, traceWindowSourceByteLimit + 1, 0},
+		{"source_metadata_payload_limit", true, 80 << 20, traceSpanSourceByteLimit + 1},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+			expectSourcePageFence(mock, 4, 7, tc.valid)
+			if tc.raw > 0 {
+				mock.ExpectQuery("SELECT COUNT.*SUM.*OCTET_LENGTH").WillReturnRows(sqlmock.NewRows([]string{"count", "bytes", "max"}).AddRow(1, tc.raw, tc.raw))
+			}
+			if tc.compact > 0 {
+				mock.ExpectQuery("SELECT COUNT.*JSON_REMOVE").WillReturnRows(sqlmock.NewRows([]string{"count", "bytes", "max"}).AddRow(1, tc.compact, tc.compact))
+			}
+			mock.ExpectRollback()
+			result, err := s.traceSourceSnapshot(context.Background(), "org", "space", "abc", true)
+			require.NoError(t, err)
+			require.Equal(t, readModelUnsupported(tc.reason), result)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}

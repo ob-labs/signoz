@@ -79,6 +79,7 @@ func expectLifecycleSummaries(mock sqlmock.Sqlmock, topicsReady, modelsReady boo
 		probe(ingest.TraceProjectionTopicsSourcesColumn).WillReturnError(sql.ErrNoRows)
 	}
 	models()
+	mock.ExpectQuery("SELECT COLUMN_TYPE,IS_NULLABLE,COLUMN_DEFAULT").WithArgs("test_trace_sources", "summary_limit_v1").WillReturnRows(sqlmock.NewRows([]string{"kind", "nullable", "default", "extra", "expression"}).AddRow("varchar(96)", "YES", nil, "", ""))
 	if !topicsReady || !modelsReady {
 		mock.ExpectQuery("SELECT generation FROM .*enabled=TRUE.*suspended=FALSE").WillReturnError(sql.ErrNoRows)
 	}
@@ -363,6 +364,7 @@ func TestProjectionLifecycleSuspendedMetricsUpgradeRemainsPending(t *testing.T) 
 	for _, column := range []string{ingest.TraceProjectionMetricsColumn, ingest.TraceProjectionRowKeysColumn, ingest.TraceProjectionTopicsMaskColumn, ingest.TraceProjectionTopicsSourcesColumn, ingest.TraceProjectionModelsColumn} {
 		mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WithArgs("test_trace_projections", column).WillReturnError(sql.ErrNoRows)
 	}
+	mock.ExpectQuery("SELECT COLUMN_TYPE,IS_NULLABLE,COLUMN_DEFAULT").WithArgs("test_trace_sources", "summary_limit_v1").WillReturnError(sql.ErrNoRows)
 	mock.ExpectQuery("SELECT generation FROM .*enabled=TRUE.*suspended=FALSE").WillReturnError(sql.ErrNoRows)
 	for _, column := range pageColumns {
 		mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WithArgs("test_trace_projections", column[0]).WillReturnRows(sqlmock.NewRows([]string{"kind", "extra", "expression"}).AddRow("longtext", "STORED GENERATED", column[1]))

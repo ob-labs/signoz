@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -29,6 +31,16 @@ func exactTraceKeysSQL(count int) string {
 }
 
 func (s traceDeletionStore) lockTraceKeys(ctx context.Context, tx *sql.Tx, keys []traceSourceKey) (map[traceSourceKey]traceOwnership, error) {
+	return s.lockTraceKeysWithFloors(ctx, tx, keys, nil)
+}
+
+// A projection publisher needs revision_floor from the same locked rows.
+// Keep the ingest path's original select and wire shape.
+func (s traceDeletionStore) lockTraceKeysWithFloors(ctx context.Context, tx *sql.Tx, keys []traceSourceKey, floors map[traceSourceKey]int64) (map[traceSourceKey]traceOwnership, error) {
+	columns := "org_id,space_id,trace_id,provenance"
+	if floors != nil {
+		columns += ",revision_floor"
+	}
 	states := make(map[traceSourceKey]traceOwnership, len(keys))
 	for start := 0; start < len(keys); start += traceCoordinationBatchSize {
 		batch := keys[start:min(start+traceCoordinationBatchSize, len(keys))]
@@ -39,7 +51,7 @@ func (s traceDeletionStore) lockTraceKeys(ctx context.Context, tx *sql.Tx, keys 
 		if _, err := tx.ExecContext(ctx, "INSERT INTO "+s.table(ownershipDeletionTable)+" (org_id,space_id,trace_id,provenance) VALUES "+rowsSQL+" ON DUPLICATE KEY UPDATE trace_id=VALUES(trace_id)", args...); err != nil {
 			return nil, err
 		}
-		rows, err := tx.QueryContext(ctx, "SELECT org_id,space_id,trace_id,provenance FROM "+s.table(ownershipDeletionTable)+" WHERE "+predicate+" ORDER BY org_id,space_id,trace_id FOR UPDATE", args...)
+		rows, err := tx.QueryContext(ctx, "SELECT "+columns+" FROM "+s.table(ownershipDeletionTable)+" WHERE "+predicate+" ORDER BY org_id,space_id,trace_id FOR UPDATE", args...)
 		if err != nil {
 			return nil, err
 		}
@@ -47,7 +59,20 @@ func (s traceDeletionStore) lockTraceKeys(ctx context.Context, tx *sql.Tx, keys 
 			var key traceSourceKey
 			var encoded string
 			var owner traceOwnership
-			if err = rows.Scan(&key.OrgID, &key.SpaceID, &key.TraceID, &encoded); err == nil && encoded != "" {
+			if floors == nil {
+				err = rows.Scan(&key.OrgID, &key.SpaceID, &key.TraceID, &encoded)
+			} else {
+				var floor int64
+				err = rows.Scan(&key.OrgID, &key.SpaceID, &key.TraceID, &encoded, &floor)
+				if err == nil {
+					if _, exists := floors[key]; exists || floor < 0 {
+						rows.Close()
+						return nil, errTraceDeletionInvalid
+					}
+					floors[key] = floor
+				}
+			}
+			if err == nil && encoded != "" {
 				err = json.Unmarshal([]byte(encoded), &owner)
 			}
 			if err != nil {
@@ -110,8 +135,34 @@ func (s traceDeletionStore) retainedTraceTables(ctx context.Context, tx *sql.Tx)
 	return tables, nil
 }
 
-func (s traceDeletionStore) retainedTraceKeys(ctx context.Context, tx *sql.Tx, keys []traceSourceKey) (map[traceSourceKey]bool, error) {
-	return s.findRetainedTraceKeys(ctx, tx, keys, false)
+func (s traceDeletionStore) retainedTraceKeys(ctx context.Context, tx *sql.Tx, keys []traceSourceKey, w1 bool) (map[traceSourceKey]bool, error) {
+	if !w1 || len(keys) != 1 || !w1BatchedProbesEnabled() {
+		return s.findRetainedTraceKeys(ctx, tx, keys, false)
+	}
+	// The writer only needs to know whether the unseen key has any retained
+	// content. Keep discovery in this transaction and let each table compare
+	// the bound key under its own collation. A physical alias must also mark
+	// the requested key incomplete. Exact evidence and purge scans stay separate.
+	tables, err := s.retainedTraceTables(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	key := keys[0]
+	checks := make([]string, 0, len(tables))
+	args := make([]any, 0, 3*len(tables))
+	for _, table := range tables {
+		checks = append(checks, "EXISTS(SELECT 1 FROM "+s.table(table)+" WHERE "+deletionTraceWhere+")")
+		args = append(args, key.OrgID, key.SpaceID, key.TraceID)
+	}
+	var hit int
+	if err := tx.QueryRowContext(ctx, "SELECT "+strings.Join(checks, " OR "), args...).Scan(&hit); err != nil {
+		return nil, err
+	}
+	retained := map[traceSourceKey]bool{}
+	if hit != 0 {
+		retained[key] = true
+	}
+	return retained, nil
 }
 
 func (s traceDeletionStore) findRetainedTraceKeys(ctx context.Context, tx *sql.Tx, keys []traceSourceKey, exact bool, extraTables ...string) (map[traceSourceKey]bool, error) {
@@ -133,25 +184,51 @@ func (s traceDeletionStore) findRetainedTraceKeys(ctx context.Context, tx *sql.T
 		// Trace coordination locks already cover all supported writers. A
 		// currently retained compatibility row is only evidence of incomplete
 		// history, never affirmative ownership.
-		for _, table := range tables {
-			rows, err := tx.QueryContext(ctx, "SELECT DISTINCT BINARY org_id,BINARY space_id,BINARY trace_id FROM "+s.table(table)+" WHERE "+predicate, args...)
+		//
+		// Every compatibility table is read in one statement. The maintenance
+		// fence stays held until this transaction commits, so one round trip
+		// per table would extend the lock by the whole compatibility scan.
+		retained := make([]map[traceSourceKey]bool, len(tables))
+		var rows *sql.Rows
+		if len(tables) > 0 {
+			branches := make([]string, 0, len(tables))
+			branchArgs := make([]any, 0, len(tables)*len(args))
+			for index, table := range tables {
+				branches = append(branches, "SELECT DISTINCT "+strconv.Itoa(index)+" AS source, BINARY org_id,BINARY space_id,BINARY trace_id FROM "+s.table(table)+" WHERE "+predicate)
+				branchArgs = append(branchArgs, args...)
+			}
+			rows, err = tx.QueryContext(ctx, strings.Join(branches, " UNION ALL "), branchArgs...)
 			if err != nil {
 				return nil, err
 			}
-			found := false
 			for rows.Next() {
+				var source int
 				var key traceSourceKey
-				if err = rows.Scan(&key.OrgID, &key.SpaceID, &key.TraceID); err != nil {
+				if err = rows.Scan(&source, &key.OrgID, &key.SpaceID, &key.TraceID); err != nil {
 					rows.Close()
 					return nil, err
 				}
-				found = true
-				result[key] = true
+				if source < 0 || source >= len(retained) {
+					rows.Close()
+					return nil, fmt.Errorf("unexpected retained key source %d", source)
+				}
+				if retained[source] == nil {
+					retained[source] = map[traceSourceKey]bool{}
+				}
+				retained[source][key] = true
 			}
 			err = rows.Err()
 			rows.Close()
 			if err != nil {
 				return nil, err
+			}
+		}
+		// Tables keep their order: the collation attribution below must see
+		// exactly the keys that earlier tables already established.
+		for index, table := range tables {
+			found := len(retained[index]) > 0
+			for key := range retained[index] {
+				result[key] = true
 			}
 			if !found || exact {
 				continue

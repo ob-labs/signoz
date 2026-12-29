@@ -31,6 +31,8 @@ func TestStatisticsAggregateDeclinesIncompleteAndEmergencyOff(t *testing.T) {
 				mock.ExpectQuery("SELECT VERSION").WillReturnRows(sqlmock.NewRows([]string{"version"}).AddRow("5.7.25-OceanBase_CE-v4.4.2.1"))
 				expectStatisticsReady(mock)
 				mock.ExpectQuery("SELECT COUNT.*candidateTraceCount").WillReturnRows(statisticsGateRows(1, 2, 1, 0, 0, 0, 0, 0, 0, nil))
+				// No matching raw provenance can be established in this snapshot.
+				mock.ExpectQuery("SELECT i.trace_id,i.span_count").WillReturnRows(ownerProbeRows())
 			}
 			mock.ExpectRollback()
 			value, e := store.traceMetricsAggregate(context.Background(), "org", windowTestParams(), "hour", "model")

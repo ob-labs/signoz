@@ -18,44 +18,53 @@ import (
 )
 
 type nativeListParams struct {
-	PricingInventory  pricingWindowMode
-	ProjectionContext string
-	From              int64
-	To                int64
-	User              string
-	SpaceID           string
-	AgentProduct      string
-	AgentUUID         string
-	TraceID           string
-	TraceIDs          []string
-	SessionID         string
-	SessionIDs        []string
-	SpanIDs           []string
-	Page              int
-	Limit             int
-	Fields            []string
-	Filters           []nativeFilter
-	OrderBy           string
-	SearchType        string
-	Keyword           string
-	InputKeyword      string
-	Tags              []string
-	Env               string
-	Scene             string
-	Username          string
-	IncludeSpans      bool
-	OperationFacts    bool
-	MetadataOnly      bool
-	Topics            *topicFilter
-	ObservationModel  string
-	TokenNullsLast    bool
-	SpansOnly         bool
-	TraceOutline      bool
-	TracePreview      bool
-	BoundedContent    bool
+	scheduledSQL           bool // server-side trial only, never populated from query parameters
+	PricingInventory       pricingWindowMode
+	ProjectionContext      string
+	From                   int64
+	To                     int64
+	User                   string
+	SpaceID                string
+	AgentProduct           string
+	AgentUUID              string
+	TraceID                string
+	TraceIDs               []string
+	SessionID              string
+	SessionIDs             []string
+	SpanIDs                []string
+	Page                   int
+	Limit                  int
+	Fields                 []string
+	Filters                []nativeFilter
+	OrderBy                string
+	SearchType             string
+	Keyword                string
+	InputKeyword           string
+	Tags                   []string
+	Env                    string
+	Scene                  string
+	Username               string
+	IncludeSpans           bool
+	OperationFacts         bool
+	AllowPartialStatistics bool
+	MetadataOnly           bool
+	Topics                 *topicFilter
+	ObservationModel       string
+	BoundedContent         bool
+	TokenNullsLast         bool
+	SpansOnly              bool
+	TraceOutline           bool
+	TracePreview           bool
+
+	AllowPartialContent   bool
+	AllowPartialSummaries bool
+	AllowPendingSummaries bool
+	AllowDirectoryRows    bool
+	// Internal only. Populated from the same snapshot as the page, never from a caller.
+	unavailableSummaries []string
 }
 
-const nativeSpanProjection = `trace_id,
+const nativeSpanProjectionCore = `trace_id,
 	span_id,
 	parent_span_id,
 	span_name AS name,
@@ -72,7 +81,9 @@ const nativeSpanProjection = `trace_id,
 	space_id,
 	agent_product,
 	session_id,
-	resource_attributes,
+	resource_attributes`
+
+const nativeSpanProjection = nativeSpanProjectionCore + `,
 	attributes,
 	events,
 	links,
@@ -419,7 +430,11 @@ func (store *oceanBaseStore) getTraceDetail(ctx context.Context, orgID, traceID 
 	}
 	query := `SELECT ` + projection + `
 	FROM ` + source + ` WHERE ` + where + ` ORDER BY timestamp ASC`
-	rows, err := store.queryRows(ctx, query, args...)
+	decoder := decodeNativeJSON
+	if store.scheduledSQL && !params.TracePreview {
+		decoder = decodeLargeNativeJSON
+	}
+	rows, err := store.queryRowsUsing(ctx, decoder, query, args...)
 	if err != nil {
 		return nativeTraceDetailResponse{}, err
 	}
@@ -1653,24 +1668,39 @@ func newNativeUsageItem(id string, input, output, total float64) nativeUsageItem
 }
 
 func (store *oceanBaseStore) getSpanBatch(ctx context.Context, orgID string, params nativeListParams) (nativeSpanBatchResponse, error) {
+	var lease bodyLease
+	defer lease.release()
+	return store.readSpanBatch(ctx, orgID, params, &lease)
+}
+
+func (store *oceanBaseStore) readSpanBatch(ctx context.Context, orgID string, params nativeListParams, lease *bodyLease) (nativeSpanBatchResponse, error) {
 	where, args, err := nativeTraceWhere(orgID, params)
 	if err != nil {
 		return nativeSpanBatchResponse{}, err
 	}
-	// Bound only the requested spans, in the same snapshot as the read.
-	// A large sibling must not block the selected span. Do not silently
-	// drop members from a batch that exceeds either source limit.
-	projection := store.pilotStatusProjection("trace_span") + ", " + nativeSpanRevision
-	size := nativeSpanSourceBytesSQL()
-	gate := "SELECT MAX(" + size + ") AS max_bytes, SUM(" + size + ") AS total_bytes FROM " + store.tracesTable() + " WHERE " + where
-	query := "SELECT " + projection +
-		" FROM (" + gate + ") span_gate JOIN " + store.tracesTable() + " AS trace_span" +
-		fmt.Sprintf(" ON max_bytes <= %d AND total_bytes <= %d AND (", sourcePageSpanByteLimit, sourcePageTraceByteLimit) + where + ") ORDER BY timestamp ASC"
-	rows, err := store.queryRows(ctx, query, append(args, args...)...)
+	var rows []map[string]any
+	agent := scopedSpanAgent(params)
+	guarded := store.bodyReads != nil && agent != ""
+	if guarded {
+		rows, err = store.singleSpan(ctx, orgID, agent, params, where, args, lease)
+	} else {
+		// Bound only the requested spans, in the same snapshot as the read.
+		// A large sibling must not block the selected span. Do not silently
+		// drop members from a batch that exceeds either source limit.
+		projection := store.pilotStatusProjection("trace_span") + ", " + nativeSpanRevision
+		size := nativeSpanSourceBytesSQL()
+		gate := "SELECT MAX(" + size + ") AS max_bytes, SUM(" + size + ") AS total_bytes FROM " + store.tracesTable() + " WHERE " + where
+		query := "SELECT " + projection +
+			" FROM (" + gate + ") span_gate JOIN " + store.tracesTable() + " AS trace_span" +
+			fmt.Sprintf(" ON max_bytes <= %d AND total_bytes <= %d AND (", sourcePageSpanByteLimit, sourcePageTraceByteLimit) + where + ") ORDER BY timestamp ASC"
+		rows, err = store.queryRows(ctx, query, append(args, args...)...)
+	}
 	if err != nil {
 		return nativeSpanBatchResponse{}, err
 	}
-	if len(rows) == 0 {
+	// A scoped lookup reports an over-limit row directly. A miss must
+	// not be reinterpreted using a weaker count on a different snapshot.
+	if !guarded && len(rows) == 0 {
 		count, err := store.getTraceSpanCount(ctx, orgID, params.TraceID, params)
 		if err != nil {
 			return nativeSpanBatchResponse{}, err

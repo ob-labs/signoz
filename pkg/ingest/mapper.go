@@ -63,11 +63,37 @@ var correlationKeys = struct {
 }
 
 func extractCorrelation(resource, signal pcommon.Map, configuredOrgID string) correlation {
+	c := extractCorrelationStrings(attributeStrings(resource), attributeStrings(signal), configuredOrgID)
+	if configuredOrgID == "" {
+		c.orgID = truncate(c.orgID, 255)
+	}
+	c.spaceID = truncate(c.spaceID, 255)
+	c.runID = truncate(c.runID, 255)
+	c.sessionID = truncate(c.sessionID, 255)
+	c.userID = truncate(c.userID, 255)
+	c.product = truncate(c.product, 255)
+	c.agentName = truncate(c.agentName, 255)
+	return c
+}
+
+type attributeStringLookup func(string) (string, bool)
+
+func attributeStrings(attrs pcommon.Map) attributeStringLookup {
+	return func(key string) (string, bool) {
+		value, ok := attrs.Get(key)
+		if !ok {
+			return "", false
+		}
+		return value.AsString(), true
+	}
+}
+
+func extractCorrelationStrings(resource, signal attributeStringLookup, configuredOrgID string) correlation {
 	lookup := func(keys []string) string {
-		for _, attrs := range []pcommon.Map{signal, resource} {
+		for _, attrs := range []attributeStringLookup{signal, resource} {
 			for _, key := range keys {
-				if value, ok := attrs.Get(key); ok {
-					return truncate(value.AsString(), 255)
+				if value, ok := attrs(key); ok {
+					return value
 				}
 			}
 		}
@@ -86,12 +112,12 @@ func extractCorrelation(resource, signal pcommon.Map, configuredOrgID string) co
 	// attribute for the storage/query boundary.
 	if configuredOrgID != "" {
 		c.orgID = configuredOrgID
-	} else if v, ok := resource.Get(trustedOrgIDKey); ok && v.AsString() != "" {
+	} else if v, ok := resource(trustedOrgIDKey); ok && v != "" {
 		// No deployment-level org configured, so use the org supplied by AI Vision:
 		// the gateway's spaceauth stamps it from the authenticated ingest token
 		// (client copies are stripped), which lets org be produced by the system
 		// at registration instead of hardcoded. Read from the resource level only.
-		c.orgID = truncate(v.AsString(), 255)
+		c.orgID = v
 	} else if c.orgID == "" {
 		c.orgID = "default"
 	}
@@ -100,14 +126,16 @@ func extractCorrelation(resource, signal pcommon.Map, configuredOrgID string) co
 	// resource level (the processor strips any client-supplied copy), so a
 	// client can never steer its own storage/query partition. When absent
 	// (pre-auth rollout) we keep the client-derived value unchanged.
-	if v, ok := resource.Get(trustedSpaceIDKey); ok && v.AsString() != "" {
-		c.spaceID = truncate(v.AsString(), 255)
+	if v, ok := resource(trustedSpaceIDKey); ok && v != "" {
+		c.spaceID = v
 	}
-	if v, ok := resource.Get(trustedUserIDKey); ok && v.AsString() != "" {
-		c.userID = truncate(v.AsString(), 255)
+	if v, ok := resource(trustedUserIDKey); ok && v != "" {
+		c.userID = v
 	}
 	if c.agentName == "" {
-		c.agentName = attributeString(resource, "service.name")
+		if value, ok := resource("service.name"); ok {
+			c.agentName = value
+		}
 	}
 	return c
 }
@@ -240,13 +268,13 @@ func logBodyText(value pcommon.Value) string {
 
 // Row contract copied verbatim from the gateway-side oceanbase exporter so
 // rows written by either path are column-identical during the cutover window.
-const spanInsertColumns = `(
- org_id, space_id, timestamp, trace_id, span_id, parent_span_id, trace_state, flags, span_name, span_kind,
+const spanColumnNames = `org_id, space_id, timestamp, trace_id, span_id, parent_span_id, trace_state, flags, span_name, span_kind,
  service_name, start_time_unix_nano, end_time_unix_nano, duration_nano,
  status_code, status_message, resource_schema_url, scope_schema_url,
  scope_name, scope_version, scope_attributes, resource_attributes,
- attributes, events, links, payload, run_id, session_id, user_id, agent_product, agent_name
-) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+ attributes, events, links, payload, run_id, session_id, user_id, agent_product, agent_name`
+
+const spanInsertColumns = "(" + spanColumnNames + `) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
 
 const spanUpsert = ` ON DUPLICATE KEY UPDATE
  timestamp=VALUES(timestamp),
@@ -260,9 +288,78 @@ const spanUpsert = ` ON DUPLICATE KEY UPDATE
  events=VALUES(events), links=VALUES(links), payload=VALUES(payload), space_id=VALUES(space_id), run_id=VALUES(run_id), session_id=VALUES(session_id),
  user_id=VALUES(user_id), agent_product=VALUES(agent_product), agent_name=VALUES(agent_name)`
 
-// buildSpanRows maps an OTLP trace payload to flat signoz_traces rows. It is
-// pure (no IO) so the column contract is golden-testable without a database;
-// the args order matches spanInsertColumns exactly.
+const spanExactUpdateColumns = ` SET
+ timestamp=?, parent_span_id=?, trace_state=?, flags=?, span_name=?, span_kind=?, service_name=?,
+ start_time_unix_nano=?, end_time_unix_nano=?, duration_nano=?, status_code=?, status_message=?,
+ resource_schema_url=?, scope_schema_url=?, scope_name=?, scope_version=?, scope_attributes=?, resource_attributes=?,
+ attributes=?, events=?, links=?, payload=?, run_id=?, session_id=?, user_id=?, agent_product=?, agent_name=?
+ WHERE org_id=? AND BINARY org_id=BINARY ? AND space_id=? AND BINARY space_id=BINARY ?
+ AND trace_id=? AND BINARY trace_id=BINARY ? AND span_id=? AND BINARY span_id=BINARY ?`
+
+func spanExactUpdateArgs(row []any) []any {
+	args := make([]any, 0, len(row)+4)
+	args = append(args, row[2])
+	args = append(args, row[5:]...)
+	return append(args, row[0], row[0], row[1], row[1], row[3], row[3], row[4], row[4])
+}
+
+type spanRowContext struct {
+	correlation                          correlation
+	resourceJSON, scopeJSON, serviceName string
+	resourceSchema, scopeSchema          string
+	scopeName, scopeVersion              string
+}
+
+// mapSpanRow returns arguments in the exact order of spanInsertColumns.
+func mapSpanRow(span ptrace.Span, spanIndex int, row spanRowContext) ([]any, error) {
+	attributesJSON, err := jsonString(span.Attributes().AsRaw())
+	if err != nil {
+		return nil, fmt.Errorf("encode span attributes: %w", err)
+	}
+	eventsJSON, err := spanEventsJSON(span.Events())
+	if err != nil {
+		return nil, fmt.Errorf("encode span events: %w", err)
+	}
+	linksJSON, err := spanLinksJSON(span.Links())
+	if err != nil {
+		return nil, fmt.Errorf("encode span links: %w", err)
+	}
+	traceID := traceIDString(span.TraceID())
+	spanID := spanIDString(span.SpanID())
+	if traceID == "" {
+		traceID = digest("missing-trace-id", row.resourceJSON, row.scopeJSON, span.Name(), timestampArg(span.StartTimestamp()))[:32]
+	}
+	if spanID == "" {
+		spanID = digest("missing-span-id", traceID, span.Name(), timestampArg(span.StartTimestamp()), strconv.Itoa(spanIndex))[:16]
+	}
+	start := uint64(span.StartTimestamp())
+	end := uint64(span.EndTimestamp())
+	duration := uint64(0)
+	if end >= start {
+		duration = end - start
+	}
+	correlation := row.correlation
+	payloadJSON, err := jsonString(map[string]any{
+		"trace_id": traceID, "span_id": spanID, "parent_span_id": spanIDString(span.ParentSpanID()),
+		"name": span.Name(), "kind": span.Kind().String(), "start_time_unix_nano": start,
+		"end_time_unix_nano": end, "status_code": int16(span.Status().Code()),
+		"status_message": span.Status().Message(), "resource_attributes": json.RawMessage(row.resourceJSON),
+		"attributes": json.RawMessage(attributesJSON), "events": json.RawMessage(eventsJSON), "links": json.RawMessage(linksJSON),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("encode span payload: %w", err)
+	}
+	return []any{
+		correlation.orgID, correlation.spaceID, strconv.FormatUint(start, 10), traceID, spanID, spanIDString(span.ParentSpanID()), span.TraceState().AsRaw(), uint32(span.Flags()),
+		truncate(span.Name(), 512), span.Kind().String(), row.serviceName,
+		strconv.FormatUint(start, 10), strconv.FormatUint(end, 10), strconv.FormatUint(duration, 10),
+		int16(span.Status().Code()), span.Status().Message(), truncate(row.resourceSchema, 512), truncate(row.scopeSchema, 512),
+		truncate(row.scopeName, 255), truncate(row.scopeVersion, 255), row.scopeJSON, row.resourceJSON, attributesJSON,
+		eventsJSON, linksJSON, payloadJSON, correlation.runID, correlation.sessionID, correlation.userID, correlation.product, correlation.agentName,
+	}, nil
+}
+
+// buildSpanRows retains the legacy request mapping and its identity fallbacks.
 func buildSpanRows(traces ptrace.Traces, orgID string) ([][]any, error) {
 	rows := make([][]any, 0, traces.SpanCount())
 	resourceSpans := traces.ResourceSpans()
@@ -282,54 +379,20 @@ func buildSpanRows(traces ptrace.Traces, orgID string) ([][]any, error) {
 			if err != nil {
 				return nil, fmt.Errorf("encode trace scope attributes: %w", err)
 			}
+			row := spanRowContext{
+				resourceJSON: resourceJSON, scopeJSON: scopeJSON, serviceName: serviceName,
+				resourceSchema: rs.SchemaUrl(), scopeSchema: ss.SchemaUrl(),
+				scopeName: scope.Name(), scopeVersion: scope.Version(),
+			}
 			spans := ss.Spans()
 			for spanIndex := 0; spanIndex < spans.Len(); spanIndex++ {
 				span := spans.At(spanIndex)
-				attributesJSON, err := jsonString(span.Attributes().AsRaw())
+				row.correlation = extractCorrelation(resource, span.Attributes(), orgID)
+				mapped, err := mapSpanRow(span, spanIndex, row)
 				if err != nil {
-					return nil, fmt.Errorf("encode span attributes: %w", err)
+					return nil, err
 				}
-				eventsJSON, err := spanEventsJSON(span.Events())
-				if err != nil {
-					return nil, fmt.Errorf("encode span events: %w", err)
-				}
-				linksJSON, err := spanLinksJSON(span.Links())
-				if err != nil {
-					return nil, fmt.Errorf("encode span links: %w", err)
-				}
-				traceID := traceIDString(span.TraceID())
-				spanID := spanIDString(span.SpanID())
-				if traceID == "" {
-					traceID = digest("missing-trace-id", resourceJSON, scopeJSON, span.Name(), timestampArg(span.StartTimestamp()))[:32]
-				}
-				if spanID == "" {
-					spanID = digest("missing-span-id", traceID, span.Name(), timestampArg(span.StartTimestamp()), strconv.Itoa(spanIndex))[:16]
-				}
-				start := uint64(span.StartTimestamp())
-				end := uint64(span.EndTimestamp())
-				duration := uint64(0)
-				if end >= start {
-					duration = end - start
-				}
-				correlation := extractCorrelation(resource, span.Attributes(), orgID)
-				payloadJSON, err := jsonString(map[string]any{
-					"trace_id": traceID, "span_id": spanID, "parent_span_id": spanIDString(span.ParentSpanID()),
-					"name": span.Name(), "kind": span.Kind().String(), "start_time_unix_nano": start,
-					"end_time_unix_nano": end, "status_code": int16(span.Status().Code()),
-					"status_message": span.Status().Message(), "resource_attributes": resource.AsRaw(),
-					"attributes": span.Attributes().AsRaw(), "events": json.RawMessage(eventsJSON), "links": json.RawMessage(linksJSON),
-				})
-				if err != nil {
-					return nil, fmt.Errorf("encode span payload: %w", err)
-				}
-				rows = append(rows, []any{
-					correlation.orgID, correlation.spaceID, strconv.FormatUint(start, 10), traceID, spanID, spanIDString(span.ParentSpanID()), span.TraceState().AsRaw(), uint32(span.Flags()),
-					truncate(span.Name(), 512), span.Kind().String(), serviceName,
-					strconv.FormatUint(start, 10), strconv.FormatUint(end, 10), strconv.FormatUint(duration, 10),
-					int16(span.Status().Code()), span.Status().Message(), truncate(rs.SchemaUrl(), 512), truncate(ss.SchemaUrl(), 512),
-					truncate(scope.Name(), 255), truncate(scope.Version(), 255), scopeJSON, resourceJSON, attributesJSON,
-					eventsJSON, linksJSON, payloadJSON, correlation.runID, correlation.sessionID, correlation.userID, correlation.product, correlation.agentName,
-				})
+				rows = append(rows, mapped)
 			}
 		}
 	}

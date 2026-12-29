@@ -2,7 +2,6 @@ package aivision
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -185,7 +184,7 @@ func boolInt(value bool) int {
 	return 0
 }
 
-func (s *oceanBaseStore) publishStatistics(ctx context.Context, tx *sql.Tx, org string, p traceProjection, capability ...bool) error {
+func (s *oceanBaseStore) publishStatistics(ctx context.Context, w *projectionWriter, org string, p traceProjection, capability ...bool) error {
 	facts, e := parseTraceStatistics(p)
 	if e != nil {
 		return e
@@ -209,7 +208,7 @@ func (s *oceanBaseStore) publishStatistics(ctx context.Context, tx *sql.Tx, org 
 	if len(capability) > 0 {
 		ready = capability[0]
 	} else {
-		ready, e = ingest.TraceStatisticsSchemaReady(ctx, tx, s.cfg.TablePrefix)
+		ready, e = ingest.TraceStatisticsSchemaReady(ctx, w.tx, s.cfg.TablePrefix)
 		if e != nil {
 			return e
 		}
@@ -220,17 +219,18 @@ func (s *oceanBaseStore) publishStatistics(ctx context.Context, tx *sql.Tx, org 
 	// Source CAS and the maintenance fence are already held by the caller. A
 	// reprojected Trace replaces its entire contribution, including removed calls.
 	for _, suffix := range []string{"call_statistics", "trace_statistics"} {
-		if _, e = tx.ExecContext(ctx, "DELETE FROM "+s.readModelTable(suffix)+" WHERE org_id=? AND space_id=? AND trace_id=?", org, p.SpaceID, p.TraceID); e != nil {
+		if e = w.exec(ctx, "DELETE FROM "+s.readModelTable(suffix)+" WHERE org_id=? AND space_id=? AND trace_id=?", org, p.SpaceID, p.TraceID); e != nil {
 			return e
 		}
 	}
 	trace := facts.Trace
-	if _, e = tx.ExecContext(ctx, "INSERT INTO "+s.readModelTable("trace_statistics")+" (org_id,space_id,trace_id,source_revision,projection_context,receipt,eligible,span_count,generation_count,tool_count,latency_ms,error_count) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", org, p.SpaceID, p.TraceID, p.SourceRevision, p.ProjectionContext, facts.Receipt, eligible, trace.SpanCount, trace.GenerationCount, trace.ToolCount, trace.Latency, trace.ErrorCount); e != nil {
+	if e = w.exec(ctx, "INSERT INTO "+s.readModelTable("trace_statistics")+" (org_id,space_id,trace_id,source_revision,projection_context,receipt,eligible,span_count,generation_count,tool_count,latency_ms,error_count) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", org, p.SpaceID, p.TraceID, p.SourceRevision, p.ProjectionContext, facts.Receipt, eligible, trace.SpanCount, trace.GenerationCount, trace.ToolCount, trace.Latency, trace.ErrorCount); e != nil {
 		return e
 	}
 	if !eligible {
 		return nil
 	}
+	rows := make([][]any, 0, len(facts.Calls))
 	for _, call := range facts.Calls {
 		values := []any{org, p.SpaceID, p.TraceID, call.ID, call.Kind, call.StartNS, call.Model, call.Provider, call.Ambiguous}
 		for _, value := range []json.RawMessage{call.Input, call.Output, call.Total, call.CacheRead, call.CacheWrite, call.Reasoning} {
@@ -242,10 +242,52 @@ func (s *oceanBaseStore) publishStatistics(ctx context.Context, tx *sql.Tx, org 
 			values = append(values, v)
 		}
 		values = append(values, call.Cost.Currency)
-		query := "INSERT INTO " + s.readModelTable("call_statistics") + " (org_id,space_id,trace_id,observation_id,kind,start_ns,model,provider,ambiguous,input_tokens,output_tokens,total_tokens,cache_read_input_tokens,cache_write_input_tokens,reasoning_tokens,cost_total,cost_input,cost_output,cost_currency) VALUES (" + strings.TrimSuffix(strings.Repeat("?,", len(values)), ",") + ")"
-		if _, e = tx.ExecContext(ctx, query, values...); e != nil {
+		rows = append(rows, values)
+	}
+	return insertCallStatisticsRows(ctx, w, s.readModelTable("call_statistics"), rows)
+}
+
+// insertCallStatisticsRows writes every call contribution of one Trace inside
+// the caller's transaction, in the caller's order. The maintenance fence is
+// held until that transaction commits, so a Trace with many observations must
+// not spend one statement round trip per row on a high-latency connection.
+// Each statement stays bounded independently of the Trace size; the rows,
+// their order and the all-or-nothing transaction are unchanged.
+func insertCallStatisticsRows(ctx context.Context, w *projectionWriter, table string, rows [][]any) error {
+	const columns = " (org_id,space_id,trace_id,observation_id,kind,start_ns,model,provider,ambiguous,input_tokens,output_tokens,total_tokens,cache_read_input_tokens,cache_write_input_tokens,reasoning_tokens,cost_total,cost_input,cost_output,cost_currency)"
+	const tuple = "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+	// A Trace with hundreds of calls must not cost one statement per 64 rows:
+	// the fence is held until commit, so statement count is lock time. The
+	// byte bound still splits rows that carry large values.
+	const maxRows = 256
+	const maxBytes = 1 << 20
+	for len(rows) > 0 {
+		args := make([]any, 0, 19*min(len(rows), maxRows))
+		n, size := 0, 0
+		for n < len(rows) && n < maxRows {
+			rowBytes := 0
+			for _, arg := range rows[n] {
+				switch v := arg.(type) {
+				case string:
+					rowBytes += len(v)
+				case []byte:
+					rowBytes += len(v)
+				default:
+					rowBytes += 16
+				}
+			}
+			if n > 0 && size+rowBytes > maxBytes {
+				break
+			}
+			size += rowBytes
+			args = append(args, rows[n]...)
+			n++
+		}
+		query := "INSERT INTO " + table + columns + " VALUES " + tuple + strings.Repeat(","+tuple, n-1)
+		if e := w.exec(ctx, query, args...); e != nil {
 			return e
 		}
+		rows = rows[n:]
 	}
 	return nil
 }

@@ -155,3 +155,19 @@ func TestPublicationBatchCommitFailureNeverReturnsTentativeSuccess(t *testing.T)
 	require.Nil(t, value)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
+
+func TestPublicationBatchRemoteChunkReacquiresFence(t *testing.T) {
+	t.Setenv("SIGNOZ_AIVISION_PUBLISH_CHUNK_SIZE", "4")
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+	items := publicationItems(9)
+	expectPublicationChunk(mock, items[:4])
+	expectPublicationChunk(mock, items[4:8])
+	expectPublicationChunk(mock, items[8:])
+	value, err := s.publishTraceBatch(context.Background(), "org", items)
+	require.NoError(t, err)
+	require.Len(t, value.(map[string]any)["data"], 9)
+	require.NoError(t, mock.ExpectationsWereMet())
+}

@@ -33,6 +33,9 @@ import (
 // configured for the query service: the same DSN and table prefix that
 // signoz-ob reads, so write and read share one storage contract.
 type Config struct {
+	// TraceWriteIsolationEnabled selects the bounded native Trace receiver.
+	// The gateway ACK policy and logs/metrics paths remain independent.
+	TraceWriteIsolationEnabled bool
 	// ProjectionMaintenanceDisabled is the single emergency ingest control.
 	// The zero value enables standard revision tracking.
 	ProjectionMaintenanceDisabled bool
@@ -77,6 +80,9 @@ type endpoint struct {
 	db               *sql.DB
 	traceDeletion    *traceDeletionStore
 	traceDeletionKey string
+	invalidateW1     bool
+	traceRetry       bool
+	receiptPack      bool
 	tracesTable      string
 	logsTable        string
 	metricsTable     string
@@ -92,6 +98,19 @@ func AddToRouter(router *mux.Router, cfg Config, logger *slog.Logger) error {
 	if cfg.InternalKey == "" {
 		logger.Warn("otlp ingest endpoint disabled: internal key not configured")
 		return nil
+	}
+	w1, err := traceWriteIsolationEnabled()
+	if err != nil {
+		return err
+	}
+	w1 = w1 || cfg.TraceWriteIsolationEnabled
+	retry, err := traceRetryEnabled()
+	if err != nil {
+		return err
+	}
+	pack, err := receiptPackEnabled(retry)
+	if err != nil {
+		return err
 	}
 	if cfg.TablePrefix == "" {
 		cfg.TablePrefix = defaultTablePrefix
@@ -118,9 +137,21 @@ func AddToRouter(router *mux.Router, cfg Config, logger *slog.Logger) error {
 		_ = db.Close()
 		return err
 	}
+	if err := configureReceipts(context.Background(), db, cfg.TablePrefix, retry, pack); err != nil {
+		_ = db.Close()
+		return err
+	}
 	if err := ensureSchema(context.Background(), db, cfg.TablePrefix); err != nil {
 		_ = db.Close()
 		return err
+	}
+	// Close the first-start race with a V2 creator. Each side publishes
+	// its own tables before checking that the other writer did not win.
+	if !retry {
+		if err := configureReceipts(context.Background(), db, cfg.TablePrefix, false, false); err != nil {
+			_ = db.Close()
+			return err
+		}
 	}
 	if err := ensureTraceDeletionSchema(context.Background(), db, cfg.TablePrefix); err != nil {
 		_ = db.Close()
@@ -140,11 +171,26 @@ func AddToRouter(router *mux.Router, cfg Config, logger *slog.Logger) error {
 		logger.Warn("projection summaries unavailable; ingestion retained", "error", err)
 	}
 	initCancel()
+	var invalidateW1 bool
+	if w1 {
+		err = ensureW1WriteSchema(context.Background(), db, cfg.TablePrefix)
+	} else {
+		// A coordinated rollback must retire accounting on the next legacy
+		// mutation. Do not create sidecars for installations that never opted in.
+		invalidateW1, err = hasW1Ledger(context.Background(), db, cfg.TablePrefix)
+	}
+	if err != nil {
+		_ = db.Close()
+		return fmt.Errorf("initialize trace write policy: %w", err)
+	}
 	traceDeletion := newTraceDeletionStore(db, cfg.TablePrefix, cfg.OrgID)
 	ep := &endpoint{
 		cfg:              cfg,
 		db:               db,
 		traceDeletion:    &traceDeletion,
+		invalidateW1:     invalidateW1,
+		traceRetry:       retry,
+		receiptPack:      pack,
 		traceDeletionKey: os.Getenv("SIGNOZ_TRACE_DELETION_KEY"),
 		tracesTable:      spansTable(cfg.TablePrefix),
 		logsTable:        logsTable(cfg.TablePrefix),
@@ -152,7 +198,11 @@ func AddToRouter(router *mux.Router, cfg Config, logger *slog.Logger) error {
 		logger:           logger,
 	}
 	go ep.maintainTraceMedia()
-	router.HandleFunc("/v1/traces", ep.handleTraces).Methods(http.MethodPost)
+	if w1 {
+		router.Handle("/v1/traces", w1OwnedBodyHandler{ep.handleW1Traces}).Methods(http.MethodPost)
+	} else {
+		router.HandleFunc("/v1/traces", ep.handleTraces).Methods(http.MethodPost)
+	}
 	router.HandleFunc("/v1/logs", ep.handleLogs).Methods(http.MethodPost)
 	router.HandleFunc("/v1/metrics", ep.handleMetrics).Methods(http.MethodPost)
 	for _, action := range []string{"begin", "commit", "finish", "cancel", "state", "admit", "release", "gate", "resolve"} {
@@ -160,7 +210,7 @@ func AddToRouter(router *mux.Router, cfg Config, logger *slog.Logger) error {
 	}
 	logger.Info("otlp ingest endpoint registered",
 		slog.String("routes", "/v1/traces,/v1/logs,/v1/metrics"),
-		slog.String("table_prefix", cfg.TablePrefix))
+		slog.String("table_prefix", cfg.TablePrefix), slog.Bool("trace_write_isolation", w1))
 	return nil
 }
 
@@ -237,6 +287,20 @@ func (ep *endpoint) handleTraces(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, "decode otlp traces: "+err.Error(), http.StatusBadRequest)
 		return
+	}
+	if ep.traceRetry {
+		// Match W1 before hashing. A client cannot supply restoration metadata.
+		// This decoded request is private to the handler.
+		resources := traces.ResourceSpans()
+		for i := 0; i < resources.Len(); i++ {
+			scopes := resources.At(i).ScopeSpans()
+			for j := 0; j < scopes.Len(); j++ {
+				spans := scopes.At(j).Spans()
+				for k := 0; k < spans.Len(); k++ {
+					spans.At(k).Attributes().Remove(MediaOriginalsAttribute)
+				}
+			}
+		}
 	}
 	rows, err := buildSpanRows(traces, ep.cfg.OrgID)
 	if err != nil {
@@ -337,51 +401,60 @@ func (ep *endpoint) insertRows(ctx context.Context, table, columns, upsert strin
 	defer func() { _ = tx.Rollback() }()
 	tracking := false
 	if table == ep.tracesTable {
-		enabled, generation, err := LockProjectionMaintenance(ctx, tx, ep.cfg.TablePrefix)
-		if err != nil {
-			return fmt.Errorf("lock projection maintenance before raw write: %w", err)
-		}
-		tracking = enabled && !ep.cfg.ProjectionMaintenanceDisabled
-		if !tracking && generation > 0 {
-			query := "UPDATE " + tableName(ep.cfg.TablePrefix, "projection_maintenance") + " SET enabled=FALSE,rebuild_required=TRUE WHERE id=1"
-			if ep.cfg.ProjectionMaintenanceDisabled {
-				query = "UPDATE " + tableName(ep.cfg.TablePrefix, "projection_maintenance") + " SET generation=generation+IF(enabled,1,0),enabled=FALSE,suspended=TRUE,rebuild_required=TRUE WHERE id=1"
-			}
-			if _, err := tx.ExecContext(ctx, query); err != nil {
-				return err
-			}
-		}
-	}
-	if ep.traceDeletion != nil && (table == ep.tracesTable || table == ep.logsTable) {
-		rows, err = ep.traceDeletion.prepareWrites(ctx, tx, rows, table == ep.tracesTable, ep.cfg.OrgID)
+		tracking, err = ep.lockTraceWriteMaintenance(ctx, tx)
 		if err != nil {
 			return err
+		}
+	}
+	var retryErr error
+	if ep.traceDeletion != nil && (table == ep.tracesTable || table == ep.logsTable) {
+		versions := ep.deliveryVersions(table == ep.tracesTable)
+		rows, err = ep.traceDeletion.prepareWrites(ctx, tx, rows, table == ep.tracesTable, ep.cfg.OrgID, false, versions, false)
+		if err != nil {
+			if !IsTraceDeletionBusy(err) || len(rows) == 0 {
+				return err
+			}
+			retryErr = err
 		}
 		if len(rows) == 0 {
 			return nil
 		}
+		if err = versions.record(ctx, tx, rows); err != nil {
+			return err
+		}
 	}
 	if tracking {
-		for _, key := range traceSourceKeys(rows) {
-			if err := LockTraceSource(ctx, tx, ep.cfg.TablePrefix, key.OrgID, key.SpaceID, key.TraceID); err != nil {
-				return err
-			}
+		if err := lockTraceSources(ctx, tx, ep.cfg.TablePrefix, traceSourceKeys(rows)); err != nil {
+			return err
 		}
 	}
 	if table == ep.tracesTable && columns == spanInsertColumns {
+		if ep.invalidateW1 {
+			for _, key := range traceSourceKeys(rows) {
+				if err := invalidateW1Ledger(ctx, tx, ep.cfg.TablePrefix, key); err != nil {
+					return err
+				}
+			}
+		}
 		rows, err = prepareTraceMediaRows(ctx, tx, ep.cfg.TablePrefix, rows)
 		if err != nil {
 			return errors.WrapInternalf(err, errors.CodeInternal, "prepare trace media")
 		}
 	}
-	stmt, err := tx.PrepareContext(ctx, "INSERT INTO "+table+columns+upsert)
-	if err != nil {
-		return fmt.Errorf("prepare upsert for %s: %w", table, err)
-	}
-	defer stmt.Close()
-	for _, row := range rows {
-		if _, err := stmt.ExecContext(ctx, row...); err != nil {
-			return fmt.Errorf("upsert row into %s: %w", table, err)
+	if table == ep.tracesTable && columns == spanInsertColumns {
+		if err := insertSpanChunks(ctx, tx, table, rows); err != nil {
+			return err
+		}
+	} else {
+		stmt, err := tx.PrepareContext(ctx, "INSERT INTO "+table+columns+upsert)
+		if err != nil {
+			return fmt.Errorf("prepare upsert for %s: %w", table, err)
+		}
+		defer stmt.Close()
+		for _, row := range rows {
+			if _, err := stmt.ExecContext(ctx, row...); err != nil {
+				return fmt.Errorf("upsert row into %s: %w", table, err)
+			}
 		}
 	}
 	if tracking {
@@ -396,6 +469,62 @@ func (ep *endpoint) insertRows(ctx context.Context, table, columns, upsert strin
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit transaction for %s: %w", table, err)
+	}
+	return retryErr
+}
+
+func (ep *endpoint) lockTraceWriteMaintenance(ctx context.Context, tx *sql.Tx) (bool, error) {
+	enabled, generation, err := LockProjectionMaintenance(ctx, tx, ep.cfg.TablePrefix)
+	if err != nil {
+		return false, fmt.Errorf("lock projection maintenance before raw write: %w", err)
+	}
+	tracking := enabled && !ep.cfg.ProjectionMaintenanceDisabled
+	if !tracking && generation > 0 {
+		query := "UPDATE " + tableName(ep.cfg.TablePrefix, "projection_maintenance") + " SET enabled=FALSE,rebuild_required=TRUE WHERE id=1"
+		if ep.cfg.ProjectionMaintenanceDisabled {
+			query = "UPDATE " + tableName(ep.cfg.TablePrefix, "projection_maintenance") + " SET generation=generation+IF(enabled,1,0),enabled=FALSE,suspended=TRUE,rebuild_required=TRUE WHERE id=1"
+		}
+		if _, err := tx.ExecContext(ctx, query); err != nil {
+			return false, err
+		}
+	}
+	return tracking, nil
+}
+
+// Keep all chunks under the same maintenance, deletion and source locks.
+// Bound the statement size independently of the OTLP request limit.
+func insertSpanChunks(ctx context.Context, tx *sql.Tx, table string, rows [][]any) error {
+	columns, tuple, ok := strings.Cut(spanInsertColumns, " VALUES ")
+	if !ok {
+		return fmt.Errorf("invalid span insert template")
+	}
+	for len(rows) > 0 {
+		args := make([]any, 0, 31*min(len(rows), 64))
+		n, size := 0, 0
+		for n < len(rows) && n < 64 {
+			bytes := 0
+			for _, arg := range rows[n] {
+				switch v := arg.(type) {
+				case string:
+					bytes += len(v)
+				case []byte:
+					bytes += len(v)
+				default:
+					bytes += 16
+				}
+			}
+			if n > 0 && size+bytes > 1<<20 {
+				break
+			}
+			size += bytes
+			args = append(args, rows[n]...)
+			n++
+		}
+		query := "INSERT INTO " + table + columns + " VALUES " + tuple + strings.Repeat(","+tuple, n-1) + spanUpsert
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+			return fmt.Errorf("upsert span chunk: %w", err)
+		}
+		rows = rows[n:]
 	}
 	return nil
 }

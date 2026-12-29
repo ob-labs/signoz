@@ -49,6 +49,7 @@ func TestStatisticsInitializerUsesEngineRowDDL(t *testing.T) {
 		name, version, suffix string
 	}{
 		{"oceanbase_explicit_row", "5.7.25-OceanBase_CE-v4.4.2.1", ` WITH COLUMN GROUP\(all columns\)`},
+		{"oceanseek_explicit_row", "5.7.25-OceanSeek-v4.6.3.1", ` WITH COLUMN GROUP\(all columns\)`},
 		{"seekdb_default_row", "5.7.25-OceanBase seekdb-v1.4.0.0", ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -71,5 +72,22 @@ func TestStatisticsInitializerUsesEngineRowDDL(t *testing.T) {
 			require.ErrorIs(t, e, stop)
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
+	}
+}
+
+func TestStatisticsOceanSeekBuild(t *testing.T) {
+	for _, version := range []string{"5.7.25-OceanSeek-v4.6.3.1", "5.7.25-OceanSeek-v4.6.3.0", "5.7.25-OceanSeek-v4.6.3.10", "5.7.25-OceanSeek-v4.6.3.1-rc", "unknown-OceanSeek-v4.6.3.1", "5.7.25-OceanSeek-v4.6.3.1-OceanBase-v4.6"} {
+		supported := version == "5.7.25-OceanSeek-v4.6.3.1"
+		require.Equal(t, supported, TraceStatisticsVersionSupported(version), version)
+		statements, err := TraceStatisticsDDLForVersion("test", version)
+		if supported {
+			require.NoError(t, err)
+			require.Len(t, statements, 2)
+			for _, q := range statements {
+				require.Contains(t, q, "WITH COLUMN GROUP(all columns)")
+			}
+		} else {
+			require.Error(t, err)
+		}
 	}
 }

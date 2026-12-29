@@ -22,7 +22,11 @@ const nativeScopeWireByteAllowance = 4096
 // per-row allowance. Raw source bytes and escaped response bytes have separate
 // limits; rows are streamed and checked after encoding before accumulating.
 func nativeSpanSourceBytesSQL() string {
-	columns := []string{"trace_id", "span_id", "parent_span_id", "span_name", "span_kind", "status_message", "service_name", "user_id", "space_id", "agent_product", "session_id", "resource_attributes", "attributes", "events", "links", "payload"}
+	return spanSourceBytesSQL("attributes", "payload")
+}
+
+func spanSourceBytesSQL(attributes, payload string) string {
+	columns := []string{"trace_id", "span_id", "parent_span_id", "span_name", "span_kind", "status_message", "service_name", "user_id", "space_id", "agent_product", "session_id", "resource_attributes", attributes, "events", "links", payload}
 	parts := []string{}
 	for _, column := range columns {
 		parts = append(parts, "OCTET_LENGTH(COALESCE("+column+",''))")

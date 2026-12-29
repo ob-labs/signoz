@@ -20,6 +20,11 @@ var statisticsVersionPattern = regexp.MustCompile(`(?i)OceanBase(?:_CE)?-v([0-9]
 var statisticsSeekdbVersionPattern = regexp.MustCompile(`(?i)^(?:[0-9]+\.[0-9]+\.[0-9]+-)?(?:OceanBase )?seekdb-v([0-9]+)\.([0-9]+)\.[0-9]+(?:\.[0-9]+)?$`)
 
 func TraceStatisticsVersionSupported(version string) bool {
+	// OceanSeek uses the OceanBase row DDL and GROUPING SETS path. Keep
+	// eligibility pinned to the build verified with both live queries.
+	if strings.Contains(strings.ToLower(version), "oceanseek") {
+		return version == "5.7.25-OceanSeek-v4.6.3.1"
+	}
 	if strings.Contains(strings.ToLower(version), "seekdb") {
 		parts := statisticsSeekdbVersionPattern.FindStringSubmatch(version)
 		if len(parts) != 3 {
@@ -72,6 +77,14 @@ func statisticsReceiptMatches(kind, extra, expression string) bool {
 }
 
 func TraceStatisticsSchemaReady(ctx context.Context, db statisticsSchemaReader, prefix string) (bool, error) {
+	ready, err := statisticsReceiptReady(ctx, db, prefix)
+	if err != nil || !ready {
+		return false, err
+	}
+	return statisticsTablesReady(ctx, db, prefix)
+}
+
+func statisticsReceiptReady(ctx context.Context, db statisticsSchemaReader, prefix string) (bool, error) {
 	if !tablePrefixPattern.MatchString(prefix) {
 		return false, fmt.Errorf("invalid table prefix")
 	}
@@ -94,33 +107,39 @@ func TraceStatisticsSchemaReady(ctx context.Context, db statisticsSchemaReader, 
 	if !expression.Valid || !statisticsReceiptMatches(kind, extra, expression.String) {
 		return false, nil
 	}
-	return statisticsTablesReady(ctx, db, prefix)
+	return true, nil
 }
 
-// An existing name is not proof of a usable typed schema. Check types,
-// precision, nullability and the exact primary key before trusting its values.
-func statisticsTablesReady(ctx context.Context, db statisticsSchemaReader, prefix string) (bool, error) {
-	type column struct {
-		name, kind               string
-		nullable                 bool
-		precision, scale, length int
-	}
-	shared := []column{{"org_id", "varchar", false, 0, 0, 255}, {"space_id", "varchar", false, 0, 0, 255}, {"trace_id", "varchar", false, 0, 0, 32}}
-	trace := append(append([]column{}, shared...), column{"source_revision", "bigint", false, 0, 0, 0}, column{"projection_context", "char", false, 0, 0, 64}, column{"receipt", "char", false, 0, 0, 64}, column{"eligible", "tinyint", false, 0, 0, 0}, column{"span_count", "bigint", false, 0, 0, 0}, column{"generation_count", "bigint", false, 0, 0, 0}, column{"tool_count", "bigint", false, 0, 0, 0}, column{"latency_ms", "double", true, 0, 0, 0}, column{"error_count", "tinyint", false, 0, 0, 0})
-	calls := append(append([]column{}, shared...), column{"observation_id", "varchar", false, 0, 0, 255}, column{"kind", "varchar", false, 0, 0, 16}, column{"start_ns", "bigint", false, 0, 0, 0}, column{"model", "varchar", true, 0, 0, 255}, column{"provider", "varchar", true, 0, 0, 255}, column{"ambiguous", "tinyint", false, 0, 0, 0})
+type statisticsTable struct {
+	suffix  string
+	columns []statisticsColumn
+}
+type statisticsColumn struct {
+	name, kind               string
+	nullable                 bool
+	precision, scale, length int
+}
+
+func requiredStatisticsTables() []statisticsTable {
+	shared := []statisticsColumn{{"org_id", "varchar", false, 0, 0, 255}, {"space_id", "varchar", false, 0, 0, 255}, {"trace_id", "varchar", false, 0, 0, 32}}
+	trace := append(append([]statisticsColumn{}, shared...), statisticsColumn{"source_revision", "bigint", false, 0, 0, 0}, statisticsColumn{"projection_context", "char", false, 0, 0, 64}, statisticsColumn{"receipt", "char", false, 0, 0, 64}, statisticsColumn{"eligible", "tinyint", false, 0, 0, 0}, statisticsColumn{"span_count", "bigint", false, 0, 0, 0}, statisticsColumn{"generation_count", "bigint", false, 0, 0, 0}, statisticsColumn{"tool_count", "bigint", false, 0, 0, 0}, statisticsColumn{"latency_ms", "double", true, 0, 0, 0}, statisticsColumn{"error_count", "tinyint", false, 0, 0, 0})
+	calls := append(append([]statisticsColumn{}, shared...), statisticsColumn{"observation_id", "varchar", false, 0, 0, 255}, statisticsColumn{"kind", "varchar", false, 0, 0, 16}, statisticsColumn{"start_ns", "bigint", false, 0, 0, 0}, statisticsColumn{"model", "varchar", true, 0, 0, 255}, statisticsColumn{"provider", "varchar", true, 0, 0, 255}, statisticsColumn{"ambiguous", "tinyint", false, 0, 0, 0})
 	for _, field := range []string{"input", "output", "total", "cache_read_input", "cache_write_input", "reasoning"} {
-		calls = append(calls, column{field + "_tokens", "decimal", true, 65, 0, 0})
+		calls = append(calls, statisticsColumn{field + "_tokens", "decimal", true, 65, 0, 0})
 	}
 	for _, field := range []string{"total", "input", "output"} {
-		calls = append(calls, column{"cost_" + field, "decimal", true, 65, 18, 0})
+		calls = append(calls, statisticsColumn{"cost_" + field, "decimal", true, 65, 18, 0})
 	}
-	calls = append(calls, column{"cost_currency", "varchar", true, 0, 0, 16})
+	calls = append(calls, statisticsColumn{"cost_currency", "varchar", true, 0, 0, 16})
+
+	return []statisticsTable{{"trace_statistics", trace}, {"call_statistics", calls}}
+}
+
+// Check types, precision, nullability and the exact primary key before trusting existing tables.
+func statisticsTablesReady(ctx context.Context, db statisticsSchemaReader, prefix string) (bool, error) {
 	predicates := []string{}
 	args := []any{}
-	for _, table := range []struct {
-		suffix  string
-		columns []column
-	}{{"trace_statistics", trace}, {"call_statistics", calls}} {
+	for _, table := range requiredStatisticsTables() {
 		for _, c := range table.columns {
 			predicate := "(TABLE_NAME=? AND COLUMN_NAME=? AND DATA_TYPE=? AND IS_NULLABLE=?"
 			nullable := "NO"
@@ -143,9 +162,75 @@ func statisticsTablesReady(ctx context.Context, db statisticsSchemaReader, prefi
 	if e := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND ("+strings.Join(predicates, " OR ")+")", args...).Scan(&count); e != nil {
 		return false, e
 	}
-	if count != len(trace)+len(calls) {
+	if count != len(predicates) {
 		return false, nil
 	}
+	return statisticsPrimaryReady(ctx, db, prefix)
+}
+
+type projectorStatisticsReader interface {
+	statisticsSchemaReader
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+// TraceProjectorStatisticsReady checks the same definitions inside the
+// projector snapshot without compiling one SQL disjunction per column.
+func TraceProjectorStatisticsReady(ctx context.Context, db projectorStatisticsReader, prefix string) (bool, error) {
+	ready, err := statisticsReceiptReady(ctx, db, prefix)
+	if err != nil || !ready {
+		return false, err
+	}
+	type key struct{ table, name string }
+	required := make(map[key]statisticsColumn)
+	for _, table := range requiredStatisticsTables() {
+		for _, c := range table.columns {
+			required[key{strings.ToLower(prefix) + "_" + table.suffix, c.name}] = c
+		}
+	}
+	rows, err := db.QueryContext(ctx, "SELECT TABLE_NAME,COLUMN_NAME,DATA_TYPE,IS_NULLABLE,CHARACTER_MAXIMUM_LENGTH,NUMERIC_PRECISION,NUMERIC_SCALE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (?,?)", prefix+"_trace_statistics", prefix+"_call_statistics")
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	seen := make(map[key]bool)
+	matched := 0
+	valid := true
+	for rows.Next() {
+		var table, name, kind, nullable string
+		var length, precision, scale sql.NullInt64
+		if err := rows.Scan(&table, &name, &kind, &nullable, &length, &precision, &scale); err != nil {
+			return false, err
+		}
+		id := key{strings.ToLower(table), strings.ToLower(name)}
+		if seen[id] {
+			valid = false
+		}
+		seen[id] = true
+		c, wanted := required[id]
+		if !wanted {
+			continue
+		} // Additive columns are allowed.
+		matched++
+		wantNull := "NO"
+		if c.nullable {
+			wantNull = "YES"
+		}
+		if !strings.EqualFold(c.kind, kind) || !strings.EqualFold(wantNull, nullable) ||
+			c.length > 0 && (!length.Valid || length.Int64 != int64(c.length)) ||
+			c.precision > 0 && (!precision.Valid || precision.Int64 != int64(c.precision) || !scale.Valid || scale.Int64 != int64(c.scale)) {
+			valid = false
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	if !valid || matched != len(required) {
+		return false, nil
+	}
+	return statisticsPrimaryReady(ctx, db, prefix)
+}
+
+func statisticsPrimaryReady(ctx context.Context, db statisticsSchemaReader, prefix string) (bool, error) {
 	var primary, matching int
 	query := `SELECT COUNT(*),COALESCE(SUM(CASE WHEN (SEQ_IN_INDEX=1 AND COLUMN_NAME='org_id') OR (SEQ_IN_INDEX=2 AND COLUMN_NAME='space_id') OR (SEQ_IN_INDEX=3 AND COLUMN_NAME='trace_id') OR (TABLE_NAME=? AND SEQ_IN_INDEX=4 AND COLUMN_NAME='observation_id') THEN 1 ELSE 0 END),0) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (?,?) AND INDEX_NAME='PRIMARY'`
 	if e := db.QueryRowContext(ctx, query, prefix+"_call_statistics", prefix+"_trace_statistics", prefix+"_call_statistics").Scan(&primary, &matching); e != nil {

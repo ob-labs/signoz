@@ -216,3 +216,104 @@ func assertOwnedProjectionIsPurged(t *testing.T, db *sql.DB, prefix, org string,
 	require.NoError(t, err)
 	require.Equal(t, true, fresh.(map[string]any)["published"], "%v", fresh)
 }
+
+// A prepared deletion fences only its target, even when two projections for
+// one Agent share the same SQL chunk. Verify the receipts and committed state.
+func TestOceanBasePreparedTraceProjectionIsolation(t *testing.T) {
+	t.Setenv("AIVISION_TRACE_DELETION_EPOCH", "projection-isolation")
+	t.Setenv("SIGNOZ_TRACE_DELETION_KEY", "isolated-control")
+	db, prefix, org, router := newPreparedTraceListRouter(t)
+	store := &oceanBaseStore{db: db, cfg: config{TablePrefix: prefix}, traceDeletionEnabled: true}
+	generation := integrationProjectionGeneration(t, db, prefix)
+	start := time.Date(2026, 10, 1, 0, 0, 1, 0, time.UTC)
+	traces := ptrace.NewTraces()
+	resource := traces.ResourceSpans().AppendEmpty()
+	attrs := resource.Resource().Attributes()
+	attrs.PutStr("aivision.space.id", "scope")
+	attrs.PutStr("aivision.agent.id", "agent")
+	attrs.PutStr("aivision.user.id", "subject")
+	attrs.PutStr("ant.agent.product", "Codex")
+	spans := resource.ScopeSpans().AppendEmpty().Spans()
+	var items []traceProjection
+	for i := 1; i <= 2; i++ {
+		var id pcommon.TraceID
+		id[15] = byte(i)
+		span := spans.AppendEmpty()
+		span.SetTraceID(id)
+		span.SetSpanID(pcommon.SpanID{byte(i)})
+		span.SetName("mixed projection")
+		span.SetStartTimestamp(pcommon.NewTimestampFromTime(start))
+		span.SetEndTimestamp(pcommon.NewTimestampFromTime(start.Add(time.Second)))
+		p := validProjection()
+		p.TraceID, p.SpaceID, p.AgentUUID = fmt.Sprintf("%032x", i), "scope", "agent"
+		p.MaintenanceGeneration, p.UserID, p.AgentProduct, p.Period = generation, "subject", "Codex", start.UnixMilli()
+		row, err := json.Marshal(map[string]any{"trace_id": p.TraceID, "start_time_unix_nano": fmt.Sprint(start.UnixNano())})
+		require.NoError(t, err)
+		p.Row = row
+		items = append(items, p)
+	}
+	raw, err := (&ptrace.JSONMarshaler{}).MarshalTraces(traces)
+	require.NoError(t, err)
+	req := httptest.NewRequest(http.MethodPost, "/v1/traces", bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Signoz-Ingest-Key", "isolated-test")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	target, other := items[0].TraceID, items[1].TraceID
+	command := func(action, phase string) {
+		t.Helper()
+		body := map[string]any{"org_id": org, "space_id": "scope", "agent_id": "agent", "request_id": "projection-isolation"}
+		if action == "begin" {
+			body["trace_ids"] = []string{target}
+		}
+		raw, err := json.Marshal(body)
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, "/v1/trace-deletions/"+action, bytes.NewReader(raw))
+		req.Header.Set("X-AIVision-Trace-Deletion-Key", "isolated-control")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var got struct {
+			Phase   string
+			Sources []struct {
+				TraceID string `json:"trace_id"`
+			}
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+		require.Equal(t, phase, got.Phase)
+		require.Len(t, got.Sources, 1)
+		require.Equal(t, target, got.Sources[0].TraceID)
+	}
+	committed := func(trace string, want bool) {
+		t.Helper()
+		var clean, present bool
+		q := "SELECT s.dirty=FALSE,p.trace_id IS NOT NULL FROM " + store.readModelTable("trace_sources") + " s LEFT JOIN " + store.readModelTable("trace_projections") + " p ON p.org_id=s.org_id AND p.space_id=s.space_id AND p.trace_id=s.trace_id AND p.source_revision=s.source_revision AND p.agent_uuid=? WHERE s.org_id=? AND s.space_id=? AND s.trace_id=?"
+		require.NoError(t, db.QueryRow(q, "agent", org, "scope", trace).Scan(&clean, &present))
+		require.Equal(t, want, clean)
+		require.Equal(t, want, present)
+	}
+	committed(target, false)
+	committed(other, false)
+	command("begin", "prepared")
+	require.GreaterOrEqual(t, projectionPublishChunkLimit, len(items))
+	for _, scheduled := range []bool{true, false} {
+		store.scheduledSQL = scheduled
+		result, err := store.publishTraceBatch(t.Context(), org, items)
+		require.NoError(t, err)
+		receipts := result.(map[string]any)["data"].([]any)
+		require.Len(t, receipts, 2)
+		require.Equal(t, map[string]any{"trace_id": target, "supported": false, "reason": "trace_deletion_fence_changed"}, receipts[0])
+		require.Equal(t, map[string]any{"trace_id": other, "supported": true, "published": true, "source_revision": int64(1), "maintenance_generation": generation}, receipts[1])
+		committed(target, false)
+		committed(other, true)
+		t.Logf("prepared scheduled=%v target=fenced sibling=published", scheduled)
+	}
+	command("cancel", "canceled")
+	result, err := store.publishTraceProjection(t.Context(), org, items[0])
+	require.NoError(t, err)
+	require.Equal(t, true, result.(map[string]any)["published"])
+	committed(target, true)
+	committed(other, true)
+	t.Log("canceled target=published sibling=published")
+}

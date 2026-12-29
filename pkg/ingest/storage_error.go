@@ -18,7 +18,9 @@ func retryableStorageError(err error) bool {
 
 func writeStorageError(w http.ResponseWriter, operation string, err error) {
 	status := http.StatusInternalServerError
-	if retryableStorageError(err) || IsTraceDeletionBusy(err) {
+	// A broken receipt page aborts the write before the raw upsert.
+	// Keep the exporter retryable while the operator repairs the ledger.
+	if errors.Is(err, errReceiptFormat) || retryableStorageError(err) || IsTraceDeletionBusy(err) || errors.Is(err, errRetryConflict) {
 		// OTLP/HTTP retries 429, 502, 503 and 504, not arbitrary 5xx.
 		// https://opentelemetry.io/docs/specs/otlp/#retryable-response-codes
 		status = http.StatusServiceUnavailable

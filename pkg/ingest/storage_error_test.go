@@ -27,6 +27,7 @@ func TestOTLPStorageFailureRetryClassification(t *testing.T) {
 			err    error
 			status int
 		}{
+			{"corrupt receipt", fmt.Errorf("cold page: %w", errReceiptFormat), 503},
 			{"lock timeout", &mysql.MySQLError{Number: 1205}, 503},
 			{"deadlock", &mysql.MySQLError{Number: 1213}, 503},
 			{"wrapped deadline", fmt.Errorf("storage: %w", context.DeadlineExceeded), 500},

@@ -20,6 +20,11 @@ const sourcePageTraceByteLimit = 128 << 20
 const sourcePageSpanByteLimit = 32 << 20
 const sourcePageSpanLimit = 128
 
+// Used by both the raw reader and the metadata-only coverage marker.
+func sourcePageRawBytesExceeded(total, largestSpan int64) bool {
+	return total > sourcePageTraceByteLimit || largestSpan > sourcePageSpanByteLimit
+}
+
 // The cursor is a scope-bound continuation, never an authorization credential.
 // Every request rechecks the current maintenance and physical source fences.
 type sourcePageCursor struct {
@@ -148,7 +153,7 @@ func (s *oceanBaseStore) traceSourcePage(ctx context.Context, org, space, trace,
 	if err = tx.QueryRowContext(ctx, "SELECT COUNT(*),COALESCE(SUM("+nativeSpanSourceBytesSQL()+"),0),COALESCE(MAX("+nativeSpanSourceBytesSQL()+"),0) FROM "+s.tracesTable()+" WHERE "+scope, args...).Scan(&rawCount, &rawBytes, &maxRawBytes); err != nil {
 		return nil, err
 	}
-	if rawCount < 1 || rawCount > 100000 || rawBytes > sourcePageTraceByteLimit || maxRawBytes > sourcePageSpanByteLimit {
+	if rawCount < 1 || rawCount > 100000 || sourcePageRawBytesExceeded(rawBytes, maxRawBytes) {
 		return readModelUnsupported("source_trace_payload_limit"), nil
 	}
 	if rawCursor == "" {

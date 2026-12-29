@@ -145,6 +145,7 @@ func TestProjectionSummaryMigrationUsesOneAlterForOnlyMissingColumns(t *testing.
 					expect.WillReturnError(sql.ErrNoRows)
 				}
 			}
+			expectTraceSummaryLimitDefinition(mock, true)
 			expectProjectionSummaryMigrationLease(mock)
 			additions := []string{}
 			// Recheck every definition under the lease before any table backfill.
@@ -157,6 +158,7 @@ func TestProjectionSummaryMigrationUsesOneAlterForOnlyMissingColumns(t *testing.
 					additions = append(additions, "ADD COLUMN "+column[0]+" "+column[1]+" GENERATED ALWAYS AS ("+column[2]+") STORED")
 				}
 			}
+			expectTraceSummaryLimitDefinition(mock, true)
 			if len(additions) > 0 {
 				mock.ExpectExec("^" + regexp.QuoteMeta("ALTER TABLE `test_trace_projections` "+strings.Join(additions, ",")) + "$").WillReturnResult(sqlmock.NewResult(0, 0))
 			}
@@ -190,6 +192,7 @@ func TestProjectionSummaryMigrationRechecksConflictBeforeAnyAlter(t *testing.T) 
 	for range traceProjectionSummaryColumns() {
 		mock.ExpectQuery(probe).WillReturnError(sql.ErrNoRows)
 	}
+	expectTraceSummaryLimitDefinition(mock, true)
 	expectProjectionSummaryMigrationLease(mock)
 	for _, column := range traceProjectionSummaryColumns() {
 		expect := mock.ExpectQuery(probe).WithArgs("test_trace_projections", column[0])
@@ -217,6 +220,7 @@ func TestProjectionSummaryMigrationPreservesConflictAndDurableOff(t *testing.T) 
 				for range traceProjectionSummaryColumns() {
 					mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WillReturnError(sql.ErrNoRows)
 				}
+				expectTraceSummaryLimitDefinition(mock, false)
 				mock.ExpectQuery("SELECT generation FROM").WillReturnError(sql.ErrNoRows)
 			}
 			err = InitializeTraceProjectionSummaries(context.Background(), db, "test")
@@ -242,13 +246,15 @@ func TestOceanBaseProjectionSummaryColumnsBackfillAndUpdates(t *testing.T) {
 	defer db.Close()
 	ctx := context.Background()
 	prefix := fmt.Sprintf("summary_%x", time.Now().UnixNano())
-	for _, suffix := range []string{"trace_projections", "projection_maintenance"} {
+	for _, suffix := range []string{"trace_projections", "trace_sources", "projection_maintenance"} {
 		suffix := suffix
 		defer func() { _, e := db.Exec("DROP TABLE IF EXISTS " + tableName(prefix, suffix)); require.NoError(t, e) }()
 	}
 	// Simulate the deployed metadata column. Startup must accept its original
 	// definition and backfill the new fields without replacing it.
 	_, err = db.Exec("CREATE TABLE " + tableName(prefix, "trace_projections") + " (id INT PRIMARY KEY,row_json LONGTEXT NOT NULL," + TraceProjectionMetadataColumn + " LONGTEXT GENERATED ALWAYS AS (" + TraceProjectionMetadataExpression + ") STORED) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin")
+	require.NoError(t, err)
+	_, err = db.Exec("CREATE TABLE " + tableName(prefix, "trace_sources") + " (id INT PRIMARY KEY)")
 	require.NoError(t, err)
 	require.NoError(t, ensureProjectionMaintenanceControl(ctx, db, prefix))
 	_, err = db.Exec("UPDATE " + tableName(prefix, "projection_maintenance") + " SET enabled=TRUE,suspended=FALSE,rebuild_required=FALSE,schema_version=1,generation=7 WHERE id=1")
@@ -465,10 +471,12 @@ func TestProjectionSummaryCancelledDDLRetainsLeaseUntilSafeExpiry(t *testing.T) 
 	for _, column := range traceProjectionSummaryColumns() {
 		mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WithArgs("test_trace_projections", column[0]).WillReturnError(sql.ErrNoRows)
 	}
+	expectTraceSummaryLimitDefinition(mock, true)
 	expectProjectionSummaryMigrationLease(mock)
 	for _, column := range traceProjectionSummaryColumns() {
 		mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WithArgs("test_trace_projections", column[0]).WillReturnError(sql.ErrNoRows)
 	}
+	expectTraceSummaryLimitDefinition(mock, true)
 	mock.ExpectExec("ALTER TABLE").WillDelayFor(time.Second).WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectExec("SET SESSION ob_query_timeout=10000000").WillReturnResult(sqlmock.NewResult(0, 0))
 	// A cancelled client cannot prove remote DDL has stopped. Do not release
@@ -493,10 +501,12 @@ func TestProjectionSummaryNetworkFailureDoesNotReleaseUnconfirmedDDL(t *testing.
 	for _, column := range traceProjectionSummaryColumns() {
 		mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WithArgs("test_trace_projections", column[0]).WillReturnError(sql.ErrNoRows)
 	}
+	expectTraceSummaryLimitDefinition(mock, true)
 	expectProjectionSummaryMigrationLease(mock)
 	for _, column := range traceProjectionSummaryColumns() {
 		mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WithArgs("test_trace_projections", column[0]).WillReturnError(sql.ErrNoRows)
 	}
+	expectTraceSummaryLimitDefinition(mock, true)
 	failure := errors.New("connection lost while waiting for ALTER")
 	mock.ExpectExec("ALTER TABLE").WillReturnError(failure)
 	mock.ExpectExec("SET SESSION ob_query_timeout=10000000").WillReturnResult(sqlmock.NewResult(0, 0))
@@ -505,4 +515,88 @@ func TestProjectionSummaryNetworkFailureDoesNotReleaseUnconfirmedDDL(t *testing.
 	mock.ExpectExec("UPDATE .*SET migration_owner='',migration_until=0 WHERE").WithArgs(projectionSummaryReleaseObserver{&released}, int64(7)).WillReturnResult(sqlmock.NewResult(0, 1))
 	require.ErrorIs(t, InitializeTraceProjectionSummaries(context.Background(), db, "test"), failure)
 	require.False(t, released, "an unconfirmed remote ALTER must retain its bounded lease")
+}
+
+func TestTraceProjectorWindowProofIsCompleteAndTransactional(t *testing.T) {
+	for _, variant := range []string{"exact", "missing", "duplicate", "virtual", "expression", "type", "null", "error"} {
+		t.Run(variant, func(t *testing.T) {
+			db, mock, e := sqlmock.New()
+			require.NoError(t, e)
+			defer db.Close()
+			mock.ExpectBegin()
+			tx, e := db.Begin()
+			require.NoError(t, e)
+			rows := sqlmock.NewRows([]string{"COLUMN_NAME", "COLUMN_TYPE", "EXTRA", "GENERATION_EXPRESSION"})
+			rows.AddRow(TraceProjectionRowKeysColumn, "longtext", "STORED GENERATED", TraceProjectionRowKeysExpression)
+			rows.AddRow(TraceProjectionMetadataColumn, "longtext", "STORED GENERATED", TraceProjectionMetadataExpression)
+			rows.AddRow(TraceProjectionOperationPreviewsColumn, "longtext", "STORED GENERATED", TraceProjectionOperationPreviewsExpression)
+			name, kind, extra := TraceProjectionMetricsColumn, "longtext", "STORED GENERATED"
+			var expr any = TraceProjectionMetricsExpression
+			switch variant {
+			case "virtual":
+				extra = "VIRTUAL GENERATED"
+			case "expression":
+				expr = TraceProjectionOperationPreviewsExpression
+			case "type":
+				kind = "text"
+			case "null":
+				expr = nil
+			case "duplicate":
+				name = TraceProjectionRowKeysColumn
+				expr = TraceProjectionRowKeysExpression
+			case "error":
+				rows.RowError(1, errors.New("interrupted"))
+			}
+			if variant != "missing" {
+				rows.AddRow(name, kind, extra, expr)
+			}
+			mock.ExpectQuery("SELECT COLUMN_NAME,COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION FROM information_schema.COLUMNS").WithArgs("test_trace_projections", TraceProjectionMetadataColumn, TraceProjectionMetricsColumn, TraceProjectionRowKeysColumn, TraceProjectionOperationPreviewsColumn).WillReturnRows(rows).RowsWillBeClosed()
+			mock.ExpectRollback()
+			ready, err := TraceProjectorWindowReady(t.Context(), tx, "test")
+			if variant == "error" {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, variant == "exact", ready)
+			require.NoError(t, tx.Rollback())
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+func TestTracePageSummaryColumnsReady(t *testing.T) {
+	for _, variant := range []string{"exact", "missing", "virtual", "duplicate", "truncated"} {
+		t.Run(variant, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			mock.ExpectBegin()
+			tx, err := db.Begin()
+			require.NoError(t, err)
+			rows := sqlmock.NewRows([]string{"COLUMN_NAME", "COLUMN_TYPE", "EXTRA", "GENERATION_EXPRESSION"}).
+				AddRow(TraceProjectionContentColumn, "longtext", "STORED GENERATED", TraceProjectionContentExpression)
+			name, extra, expr := TraceProjectionMetadataColumn, "STORED GENERATED", TraceProjectionMetadataExpression
+			switch variant {
+			case "virtual":
+				extra = "VIRTUAL GENERATED"
+			case "duplicate":
+				name, expr = TraceProjectionContentColumn, TraceProjectionContentExpression
+			case "truncated":
+				expr = expr[:len(expr)-8]
+			}
+			if variant != "missing" {
+				rows.AddRow(name, "longtext", extra, expr)
+			}
+			mock.ExpectQuery("SELECT COLUMN_NAME,COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION FROM information_schema.COLUMNS").
+				WithArgs("test_trace_projections", TraceProjectionMetadataColumn, TraceProjectionContentColumn).
+				WillReturnRows(rows).RowsWillBeClosed()
+			mock.ExpectRollback()
+			ready, err := TracePageSummaryColumnsReady(t.Context(), tx, "test")
+			require.NoError(t, err)
+			require.Equal(t, variant == "exact", ready)
+			require.NoError(t, tx.Rollback())
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
 }

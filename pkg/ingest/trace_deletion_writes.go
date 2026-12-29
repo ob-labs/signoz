@@ -120,17 +120,76 @@ func compareDeletionAgents(a, b deletionAgent) int {
 	return strings.Compare(a.Agent, b.Agent)
 }
 
-func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, rows [][]any, native bool, configuredOrg string) ([][]any, error) {
+func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, rows [][]any, native bool, configuredOrg string, w1 bool, versions *deliveryVersions, optimistic bool) ([][]any, error) {
 	writes, err := parseTraceDeletionWrites(rows, native, configuredOrg)
 	if err != nil {
 		return nil, err
 	}
 	var agents []deletionAgent
-	var keys []traceSourceKey
 	for _, write := range writes {
+		if optimistic && (!w1 || !native || !write.agent.valid() || !acceptsTraceDeletionID(write.trace.TraceID) || len(write.refs) != 0 || write.unprovenTarget != "" || write.agent != writes[0].agent || write.trace != writes[0].trace) {
+			return nil, errTraceDeletionUnavailable
+		}
 		if write.agent.valid() {
 			agents = append(agents, write.agent)
 		}
+		for _, ref := range write.refs {
+			agents = append(agents, ref.deletionAgent)
+		}
+	}
+	slices.SortFunc(agents, compareDeletionAgents)
+	fences := map[deletionAgent]traceFence{}
+	for _, agent := range slices.Compact(agents) {
+		fence, err := s.traceFence(ctx, tx, agent, !optimistic)
+		if err != nil {
+			return nil, err
+		}
+		fences[agent] = fence
+	}
+	// Preserve the original Agent-before-Trace lock order. Never create
+	// ownership or evidence for a row that will be retried.
+	var busy bool
+	// Logs can share a primary key across Trace IDs. Legacy Spans with the
+	// same key may also carry different evidence. Defer every version of
+	// a blocked key together so a replay cannot reverse their wire order.
+	var deferred map[deliveryKey]bool
+	deferKey := func(w traceDeletionWrite) {
+		if versions == nil {
+			return
+		}
+		if deferred == nil {
+			deferred = make(map[deliveryKey]bool)
+		}
+		deferred[w.deliveryKey(native)] = true
+	}
+	withoutDeferred := func(batch []traceDeletionWrite) []traceDeletionWrite {
+		if len(deferred) == 0 {
+			return batch
+		}
+		return slices.DeleteFunc(batch, func(w traceDeletionWrite) bool { return deferred[w.deliveryKey(native)] })
+	}
+	var keys []traceSourceKey
+	open := writes[:0]
+	for _, write := range writes {
+		blocked := fences[write.agent].blocks(write.trace.TraceID)
+		if write.unprovenTarget != "" && fences[write.agent].blocks(write.unprovenTarget) {
+			blocked = true
+		}
+		for _, ref := range write.refs {
+			blocked = blocked || fences[ref.deletionAgent].blocks(ref.Trace)
+		}
+		if blocked {
+			busy = true
+			deferKey(write)
+			continue
+		}
+		open = append(open, write)
+	}
+	writes = withoutDeferred(open)
+	if busy && len(writes) == 0 {
+		return nil, errTraceDeletionBusy
+	}
+	for _, write := range writes {
 		if acceptsTraceDeletionID(write.trace.TraceID) {
 			keys = append(keys, write.trace)
 		}
@@ -138,18 +197,7 @@ func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, rows 
 			keys = append(keys, traceSourceKey{write.trace.OrgID, write.trace.SpaceID, write.unprovenTarget})
 		}
 		for _, ref := range write.refs {
-			agents = append(agents, ref.deletionAgent)
 			keys = append(keys, traceSourceKey{ref.Org, ref.Space, ref.Trace})
-		}
-	}
-	slices.SortFunc(agents, compareDeletionAgents)
-	for _, agent := range slices.Compact(agents) {
-		gate, err := s.lockGate(ctx, tx, agent)
-		if err != nil {
-			return nil, err
-		}
-		if gate != "" {
-			return nil, errTraceDeletionBusy
 		}
 	}
 	slices.SortFunc(keys, compareSourceKeys)
@@ -158,47 +206,31 @@ func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, rows 
 	if err != nil {
 		return nil, err
 	}
+	// begin and commit reserve even absent requested IDs through selectOwned.
+	// Under READ COMMITTED an active deletion that raced the initial filter
+	// is now visible. A later begin must wait for this Trace to commit. No
+	// Agent row lock may be taken after the ordered Trace locks.
+	if optimistic && len(writes) > 0 {
+		gate, err := s.traceFence(ctx, tx, writes[0].agent, false)
+		if err != nil {
+			return nil, err
+		}
+		if gate.blocks(writes[0].trace.TraceID) {
+			return nil, errTraceDeletionBusy
+		}
+	}
 	markers, err := s.readTraceMarkers(ctx, tx, keys)
 	if err != nil {
 		return nil, err
 	}
-	var unseen []traceSourceKey
-	for _, key := range keys {
-		if state[key].SourceID == "" {
-			unseen = append(unseen, key)
-		}
-	}
-	retained, err := s.retainedTraceKeys(ctx, tx, unseen)
-	if err != nil {
-		return nil, err
-	}
-	touched := map[traceSourceKey]bool{}
-	live := make([][]any, 0, len(rows))
-	accepted := make([]traceDeletionWrite, 0, len(rows))
+	// An unverified evidence target can introduce additional owners. Resolve
+	// their fences before creating any receipts or recording ownership.
+	open = writes[:0]
+rowsLoop:
 	for _, write := range writes {
-		owner, linked := state[write.trace]
-		if !linked {
-			live = append(live, write.row)
-			continue
-		}
 		marked := markers[write.trace]
 		if marked[write.agent.Agent] || write.agent.Agent == "" && len(marked) > 0 {
 			continue
-		}
-		if write.unprovenTarget != "" {
-			key := traceSourceKey{write.trace.OrgID, write.trace.SpaceID, write.unprovenTarget}
-			if len(markers[key]) > 0 {
-				continue
-			}
-			for _, agent := range state[key].Owners {
-				gate, err := s.readGate(ctx, tx, deletionAgent{key.OrgID, key.SpaceID, agent})
-				if err != nil {
-					return nil, err
-				}
-				if gate != "" {
-					return nil, errTraceDeletionBusy
-				}
-			}
 		}
 		stale := false
 		for _, ref := range write.refs {
@@ -209,6 +241,61 @@ func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, rows 
 			}
 		}
 		if stale {
+			continue
+		}
+
+		if write.unprovenTarget != "" {
+			key := traceSourceKey{write.trace.OrgID, write.trace.SpaceID, write.unprovenTarget}
+			if len(markers[key]) > 0 {
+				continue
+			}
+			for _, agent := range state[key].Owners {
+				scope := deletionAgent{key.OrgID, key.SpaceID, agent}
+				gate, ok := fences[scope]
+				if !ok {
+					gate, err = s.traceFence(ctx, tx, scope, false)
+					if err != nil {
+						return nil, err
+					}
+					fences[scope] = gate
+				}
+				if gate.blocks(key.TraceID) {
+					busy = true
+					deferKey(write)
+					continue rowsLoop
+				}
+			}
+		}
+
+		open = append(open, write)
+	}
+	writes, err = versions.pending(ctx, tx, withoutDeferred(open))
+	if err != nil {
+		return nil, err
+	}
+	if len(writes) == 0 {
+		if busy {
+			return nil, errTraceDeletionBusy
+		}
+		return nil, nil
+	}
+	var unseen []traceSourceKey
+	for _, key := range keys {
+		if state[key].SourceID == "" {
+			unseen = append(unseen, key)
+		}
+	}
+	retained, err := s.retainedTraceKeys(ctx, tx, unseen, w1)
+	if err != nil {
+		return nil, err
+	}
+	touched := map[traceSourceKey]bool{}
+	live := make([][]any, 0, len(rows))
+	accepted := make([]traceDeletionWrite, 0, len(rows))
+	for _, write := range writes {
+		owner, linked := state[write.trace]
+		if !linked {
+			live = append(live, write.row)
 			continue
 		}
 		changes := owner.SourceID == "" || native && !owner.Native || write.agent.Agent != "" && !slices.Contains(owner.Owners, write.agent.Agent) || !owner.Incomplete && (write.agent.Agent == "" || owner.Epoch != s.epoch || s.epoch == "")
@@ -246,6 +333,11 @@ func (s traceDeletionStore) prepareWrites(ctx context.Context, tx *sql.Tx, rows 
 				return nil, err
 			}
 		}
+	}
+	// Legacy OTLP has one retry status per request. Allow the caller to
+	// commit the disjoint upserts first. W1 already splits by Trace.
+	if busy {
+		return live, errTraceDeletionBusy
 	}
 	return live, nil
 }
@@ -292,8 +384,8 @@ func (s traceDeletionStore) linkEvidence(ctx context.Context, tx *sql.Tx, write 
 func TraceProjectionWriteAllowed(ctx context.Context, tx *sql.Tx, prefix, org, space, agent, trace string, revision int64) (bool, error) {
 	s := traceDeletionStore{prefix: prefix}
 	scope := deletionAgent{org, space, agent}
-	gate, err := s.lockGate(ctx, tx, scope)
-	if err != nil || gate != "" {
+	gate, err := s.traceFence(ctx, tx, scope, true)
+	if err != nil || gate.blocks(trace) {
 		return false, err
 	}
 	key := traceSourceKey{org, space, trace}

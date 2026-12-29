@@ -42,6 +42,9 @@ type Module struct {
 }
 
 type oceanBaseStore struct {
+	isolatedSQL                bool
+	scheduledSQL               bool
+	bodyReads                  *bodyAdmission
 	db                         *sql.DB
 	sessionTokenGeneratedReady bool
 	traceDeletionEnabled       bool
@@ -55,9 +58,10 @@ func NewModule(settings factory.ProviderSettings, store telemetrystore.Telemetry
 	if provider, ok := store.(interface{ SQLDB() *sql.DB }); ok {
 		db = provider.SQLDB()
 	}
+	mode := os.Getenv("SIGNOZ_AIVISION_TRACE_ADMISSION_TRIAL")
 	return &Module{
 		logger: settings.Logger,
-		store: &oceanBaseStore{db: db, telemetryStore: store, querier: q, traceDeletionEnabled: strings.TrimSpace(os.Getenv("AIVISION_TRACE_DELETION_EPOCH")) != "", cfg: config{
+		store: &oceanBaseStore{db: db, scheduledSQL: db != nil && (mode == "3" || mode == "4"), isolatedSQL: db != nil && mode == "4", bodyReads: configuredBodyAdmission(db), telemetryStore: store, querier: q, traceDeletionEnabled: strings.TrimSpace(os.Getenv("AIVISION_TRACE_DELETION_EPOCH")) != "", cfg: config{
 			Enabled: cfg.Provider == "oceanbase", TablePrefix: cfg.OceanBase.TablePrefix,
 			MaxLimit: cfg.OceanBase.MaxResultRows, MaxQueryRange: cfg.OceanBase.MaxQueryRange,
 			QueryTimeout: cfg.OceanBase.QueryTimeout,
@@ -66,6 +70,9 @@ func NewModule(settings factory.ProviderSettings, store telemetrystore.Telemetry
 }
 
 func (store *oceanBaseStore) queryRows(ctx context.Context, sql string, args ...any) ([]map[string]any, error) {
+	return store.queryRowsUsing(ctx, decodeNativeJSON, sql, args...)
+}
+func (store *oceanBaseStore) queryRowsUsing(ctx context.Context, decode func(string) (any, bool), sql string, args ...any) ([]map[string]any, error) {
 	result, err := querier.ExecuteStatement(ctx, store.telemetryStore, &qbtypes.Statement{Query: sql, Args: args}, querier.StatementExecution{
 		Name: "ai_vision", Kind: qbtypes.RequestTypeRaw, MaxRows: store.cfg.MaxLimit,
 	})
@@ -75,13 +82,27 @@ func (store *oceanBaseStore) queryRows(ctx context.Context, sql string, args ...
 	raw := result.Value.(*qbtypes.RawData)
 	rows := make([]map[string]any, 0, len(raw.Rows))
 	for _, row := range raw.Rows {
-		decodeNativeColumns(row.Data)
+		decodeNativeColumnsUsing(row.Data, decode)
 		rows = append(rows, row.Data)
 	}
 	return rows, nil
 }
 
-func decodeNativeColumns(row map[string]any) {
+// Preserve OTLP nanosecond timestamps and int64 attributes exactly. Only
+// replace a text column when it contains one complete JSON value.
+func decodeNativeJSON(text string) (any, bool) {
+	decoder := json.NewDecoder(strings.NewReader(text))
+	decoder.UseNumber()
+	var decoded, trailing any
+	if decoder.Decode(&decoded) != nil || decoder.Decode(&trailing) != io.EOF {
+		return nil, false
+	}
+	return decoded, true
+}
+
+func decodeNativeColumns(row map[string]any) { decodeNativeColumnsUsing(row, decodeNativeJSON) }
+
+func decodeNativeColumnsUsing(row map[string]any, decode func(string) (any, bool)) {
 	for column, value := range row {
 		// These physical TEXT columns contain OTLP JSON. Their interpretation
 		// is a domain concern; nullable/numeric/time scanning stays in querier.
@@ -91,16 +112,8 @@ func decodeNativeColumns(row map[string]any) {
 		}
 		if column == "attributes" || column == "resource_attributes" || column == "events" || column == "links" || column == "payload" || column == "body_json" {
 			if text, ok := value.(string); ok {
-				// OTLP nanosecond timestamps and int64 attributes exceed the
-				// exact range of float64. Preserve their original JSON numbers.
-				decoder := json.NewDecoder(strings.NewReader(text))
-				decoder.UseNumber()
-				var decoded any
-				if decoder.Decode(&decoded) == nil {
-					var trailing any
-					if decoder.Decode(&trailing) == io.EOF {
-						row[column] = decoded
-					}
+				if decoded, valid := decode(text); valid {
+					row[column] = decoded
 				}
 			}
 		}

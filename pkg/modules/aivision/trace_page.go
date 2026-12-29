@@ -716,7 +716,8 @@ func tracePageSpanJSON() string {
 }
 
 // Shared across native read endpoints, including raw recovery paths. Admission
-// stays held through serialization and response writing; replicas multiply it.
+// covers serialization and, absent an explicit bounded writer lease, the
+// entire response write. Each replica has its own limit.
 var traceQuerySlots = make(chan struct{}, 2)
 
 func acquireTraceQuery(w http.ResponseWriter) bool {

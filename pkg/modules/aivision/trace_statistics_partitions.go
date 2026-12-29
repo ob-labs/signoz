@@ -28,7 +28,7 @@ func (s *oceanBaseStore) statisticsSelectedRelations(org string, p nativeListPar
 
 // The raw candidates remain the driving relation. Invalid/unselected Agents
 // cannot disappear before the all-candidate completeness count is computed.
-func (s *oceanBaseStore) statisticsGateSummarySQL(org string, p nativeListParams) (string, []any, error) {
+func (s *oceanBaseStore) statisticsCandidateJoin(org string, p nativeListParams) (string, []any, error) {
 	scope, rawArgs, e := traceWindowScope(org, p, "")
 	if e != nil {
 		return "", nil, e
@@ -43,15 +43,22 @@ func (s *oceanBaseStore) statisticsGateSummarySQL(org string, p nativeListParams
 	// Keep the exact count equality, but place it in the LEFT JOIN's ON clause.
 	joined = strings.Replace(joined, " AND t.span_count=r.span_count", "", 1)
 	predicate += " AND t.span_count=r.span_count"
+	return " FROM (" + candidate + ") r LEFT JOIN (" + joined + ") ON (" + predicate + ")", append(rawArgs, cleanArgs...), nil
+}
+
+func (s *oceanBaseStore) statisticsGateSummarySQL(org string, p nativeListParams) (string, []any, error) {
+	relation, values, e := s.statisticsCandidateJoin(org, p)
+	if e != nil {
+		return "", nil, e
+	}
 	selected := "t.trace_id IS NOT NULL"
 	args := []any{}
 	if p.AgentUUID != "" {
 		selected += " AND BINARY p.agent_uuid=BINARY ?"
 		args = append(args, p.AgentUUID)
 	}
-	facts := "SELECT r.span_count AS candidate_span_count,(t.trace_id IS NOT NULL) AS eligible,(" + selected + ") AS selected,t.span_count,t.generation_count,t.tool_count,t.error_count,t.latency_ms FROM (" + candidate + ") r LEFT JOIN (" + joined + ") ON (" + predicate + ")"
-	args = append(args, rawArgs...)
-	args = append(args, cleanArgs...)
+	facts := "SELECT r.span_count AS candidate_span_count,(t.trace_id IS NOT NULL) AS eligible,(" + selected + ") AS selected,t.span_count,t.generation_count,t.tool_count,t.error_count,t.latency_ms" + relation
+	args = append(args, values...)
 	query := `SELECT COUNT(*) AS candidateTraceCount,COALESCE(SUM(candidate_span_count),0) AS candidateSpanCount,COALESCE(SUM(CASE WHEN eligible THEN 0 ELSE 1 END),0) AS incompleteCount,COALESCE(SUM(selected),0) AS traceCount,COALESCE(SUM(CASE WHEN selected THEN span_count ELSE 0 END),0) AS spanCount,COALESCE(SUM(CASE WHEN selected THEN generation_count ELSE 0 END),0) AS generationCount,COALESCE(SUM(CASE WHEN selected THEN tool_count ELSE 0 END),0) AS toolCount,COALESCE(SUM(CASE WHEN selected THEN error_count ELSE 0 END),0) AS errorCount,COUNT(CASE WHEN selected THEN latency_ms ELSE NULL END) AS latencyCount,SUM(CASE WHEN selected THEN latency_ms ELSE NULL END) AS latencySum FROM (` + facts + ") gate_summary"
 	return query, args, nil
 }

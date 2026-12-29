@@ -39,7 +39,7 @@ func TestOceanBaseTraceReadModel(t *testing.T) {
 	key := "isolated-test-key"
 	require.NoError(t, ingest.AddToRouter(router, ingest.Config{DSN: dsn, TablePrefix: prefix, OrgID: org, InternalKey: key}, slog.New(slog.NewTextHandler(io.Discard, nil))))
 	t.Cleanup(func() {
-		for _, suffix := range []string{"traces", "logs", "metric_samples", "trace_sources", "trace_projections", "trace_projection_coverage", "projection_maintenance"} {
+		for _, suffix := range []string{"trace_list_jobs", "trace_list_rows", "traces", "logs", "metric_samples", "trace_sources", "trace_projections", "trace_projection_coverage", "projection_maintenance"} {
 			_, err := db.Exec("DROP TABLE IF EXISTS `" + prefix + "_" + suffix + "`")
 			require.NoError(t, err)
 		}
@@ -47,6 +47,123 @@ func TestOceanBaseTraceReadModel(t *testing.T) {
 	store := &oceanBaseStore{db: db, cfg: config{TablePrefix: prefix}}
 	start := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
 	fixture := tracePageIntegrationFixture{db: db, table: store.tracesTable(), org: org, start: start}
+	t.Run("large_legacy_snapshot_preserves_metadata_without_returning_bodies", func(t *testing.T) {
+		legacy, child := fixture.pair("metadata-test", 21)
+		fixture.insert(t, []tracePageIntegrationSpan{legacy, child})
+		// Each JSON value fits a 16 MiB engine packet, while their duplicated
+		// raw width cannot enter the normal one-Trace snapshot.
+		_, err := db.Exec("UPDATE "+store.tracesTable()+" SET attributes=JSON_SET(attributes,'$.\"gen_ai.output.messages\"',REPEAT('x',?), '$.\"gen_ai.usage.input_tokens\"',42, '$.\"gen_ai.request.model\"','historic-model', '$.\"aivision.billing.mode\"','subscription'),"+
+			"payload=JSON_SET(payload,'$.attributes',JSON_OBJECT('langfuse.trace.name','legacy summary','gen_ai.output.messages',REPEAT('x',?))) "+
+			"WHERE org_id=? AND space_id=? AND trace_id=? AND span_id=?", 9<<20, 9<<20, org, "metadata-test", legacy.traceID, legacy.spanID)
+		require.NoError(t, err)
+		enrolled, err := store.backfillTraceSources(ctx, org, "metadata-test", 10)
+		require.NoError(t, err)
+		require.Equal(t, true, enrolled.(map[string]any)["complete"])
+		value, err := store.traceSourceSnapshot(ctx, org, "metadata-test", legacy.traceID, false)
+		require.NoError(t, err)
+		require.Equal(t, readModelUnsupported("source_snapshot_payload_limit"), value)
+		checkCompact := func(t *testing.T) {
+			t.Helper()
+			value, err := store.traceSourceSnapshot(ctx, org, "metadata-test", legacy.traceID, true)
+			require.NoError(t, err)
+			metadata := value.(map[string]any)
+			require.Equal(t, true, metadata["supported"], "%v", metadata)
+			require.Equal(t, "native-trace-source-metadata-v2", metadata["contract"])
+			require.Equal(t, false, metadata["body_unavailable"])
+			require.Equal(t, "subject", metadata["source_user_id"])
+			require.EqualValues(t, 2, metadata["span_count"])
+			wire, err := json.Marshal(metadata)
+			require.NoError(t, err)
+			require.Less(t, len(wire), 1<<16)
+			require.Contains(t, string(wire), `"gen_ai.usage.input_tokens":42`)
+			require.Contains(t, string(wire), `"gen_ai.request.model":"historic-model"`)
+			require.Contains(t, string(wire), `"aivision.billing.mode":"subscription"`)
+			require.Contains(t, string(wire), `"langfuse.trace.name":"legacy summary"`)
+			require.NotContains(t, string(wire), "gen_ai.output.messages")
+		}
+		checkCompact(t)
+		_, err = db.Exec("UPDATE "+store.tracesTable()+" SET payload=JSON_QUOTE(payload) WHERE org_id=? AND space_id=? AND trace_id=? AND span_id=?", org, "metadata-test", legacy.traceID, legacy.spanID)
+		require.NoError(t, err)
+		checkCompact(t)
+		// Keep outcome aliases across both sources. A normalized tool argument
+		// may depend on a wrapped SDK result (or an explicit SDK error).
+		_, err = db.Exec("UPDATE "+store.tracesTable()+" SET attributes=JSON_SET(attributes,'$.\"gen_ai.tool.call.arguments\"',JSON_OBJECT('cmd','cat /skills/deploy/SKILL.md'),'$.\"gen_ai.tool.call.result\"',JSON_OBJECT('exit_code',0)),payload=JSON_QUOTE(CAST(JSON_SET(JSON_UNQUOTE(payload),'$.attributes.\"langfuse.observation.output\"',JSON_OBJECT('is_error',TRUE),'$.attributes.\"output.value\"','tool-evidence') AS CHAR)) WHERE org_id=? AND space_id=? AND trace_id=? AND span_id=?", org, "metadata-test", legacy.traceID, legacy.spanID)
+		require.NoError(t, err)
+		value, err = store.traceSourceSnapshot(ctx, org, "metadata-test", legacy.traceID, true)
+		require.NoError(t, err)
+		evidence, err := json.Marshal(value)
+		require.NoError(t, err)
+		for _, preserved := range []string{`"exit_code":0`, "langfuse.observation.output", "is_error", "tool-evidence", "/skills/deploy/SKILL.md"} {
+			require.Contains(t, string(evidence), preserved)
+		}
+		_, err = db.Exec("UPDATE "+store.tracesTable()+` SET attributes=JSON_SET(JSON_REMOVE(attributes,'$."gen_ai.output.messages"'),'$."gen_ai.tool.call.result"',REPEAT('x',?)),payload=JSON_SET(JSON_REMOVE(JSON_UNQUOTE(payload),'$.attributes."gen_ai.output.messages"'),'$.attributes."output.value"',REPEAT('x',?)) WHERE org_id=? AND space_id=? AND trace_id=? AND span_id=?`, 9<<20, 9<<20, org, "metadata-test", legacy.traceID, legacy.spanID)
+		require.NoError(t, err)
+		value, err = store.traceSourceSnapshot(ctx, org, "metadata-test", legacy.traceID, true)
+		require.NoError(t, err)
+		require.Equal(t, readModelUnsupported("source_metadata_payload_limit"), value)
+	})
+	t.Run("partial_content_only_counts_authorized_unsearched_rows", func(t *testing.T) {
+		// The worker has one hit, one eligible oversized Trace, one already
+		// ruled out by metadata, and a candidate belonging to another agent.
+		const space = "mixed-content"
+		batch := make([]tracePageIntegrationSpan, 4)
+		for i := range batch {
+			batch[i], _ = fixture.pair(space, 50+i)
+			if i == 3 {
+				batch[i].resource["aivision.agent.id"] = "other"
+			}
+		}
+		fixture.insert(t, batch)
+		coverage, err := store.backfillTraceSources(ctx, org, space, 10)
+		require.NoError(t, err)
+		require.Equal(t, true, coverage.(map[string]any)["complete"])
+		request := traceListPrepareRequest{
+			SpaceID: space, User: "subject", AgentProduct: "Codex", AgentUUID: "agent",
+			From: start.UnixMilli(), To: start.Add(time.Minute).UnixMilli(), ProjectionContext: strings.Repeat("a", 64),
+			QuerySpec: map[string]any{"input_keyword": "needle", "env": "prod", "allow_partial_content": true},
+		}
+		status, err := store.traceListPrepare(ctx, org, request)
+		require.NoError(t, err)
+		id := status.(map[string]any)["query_id"].(string)
+		work, err := store.traceListWork(ctx, org, space, request.ProjectionContext, "reader", 10)
+		require.NoError(t, err)
+		job := work.(map[string]any)["job"].(map[string]any)
+		require.Len(t, job["candidates"], 4)
+		publication := traceListPublishRequest{QueryID: id, SpaceID: space,
+			LeaseToken: job["lease_token"].(string), MaintenanceGeneration: job["maintenance_generation"].(int64)}
+		for i, span := range batch {
+			item := traceListPreparedRow{TraceID: span.traceID, SourceRevision: 1, Eligible: i < 3, Matches: i == 0}
+			if item.Eligible {
+				row := map[string]any{"trace_id": item.TraceID, "ioPreview": validProjection().Preview}
+				item.Facets = map[string][]string{"tags": {fmt.Sprintf("tag-%d", i)}}
+				if item.Matches {
+					item.SortKey = "01"
+				} else {
+					row["summaryState"] = "capacity_limited"
+					if i == 1 {
+						row["_contentUnsearched"] = true
+					}
+				}
+				item.Row, err = json.Marshal(row)
+				require.NoError(t, err)
+			}
+			publication.Rows = append(publication.Rows, item)
+		}
+		published, err := store.traceListPublish(ctx, org, publication)
+		require.NoError(t, err)
+		require.Equal(t, "ready", published.(map[string]any)["state"])
+		result, err := store.traceListPage(ctx, org, space, id, 1, 10)
+		require.NoError(t, err)
+		page := result.(map[string]any)
+		meta := page["meta"].(map[string]any)
+		require.Equal(t, 3, meta["windowTotalItems"])
+		require.Equal(t, 1, meta["totalItems"])
+		require.Equal(t, false, meta["contentSearchComplete"])
+		require.Equal(t, 1, meta["unsearchedContentItems"])
+		require.Len(t, page["data"], 1)
+		require.Equal(t, batch[0].traceID, page["data"].([]map[string]any)[0]["trace_id"])
+		require.Equal(t, []nativeFacetValue{{Value: "tag-0", Count: 1}}, page["facets"].(nativeFacets)["tags"])
+	})
 	spans := []tracePageIntegrationSpan{}
 	for i := 1; i <= 3; i++ {
 		root, child := fixture.pair("scope", i)
@@ -69,7 +186,7 @@ func TestOceanBaseTraceReadModel(t *testing.T) {
 	require.Len(t, dirty.(map[string]any)["data"], 3)
 	for i := 1; i <= 3; i++ {
 		trace := fmt.Sprintf("%032x", i)
-		snapshot, err := store.traceSourceSnapshot(ctx, org, "scope", trace)
+		snapshot, err := store.traceSourceSnapshot(ctx, org, "scope", trace, false)
 		require.NoError(t, err)
 		require.EqualValues(t, 2, snapshot.(map[string]any)["span_count"])
 		row, _ := json.Marshal(map[string]any{"trace_id": trace, "start_time_unix_nano": fmt.Sprint(start.UnixNano() + int64(i*100)), "end_time_unix_nano": fmt.Sprint(start.Add(time.Second).UnixNano()), "duration_ms": 1000, "status_code": 1, "span_count": 2, "total_tokens": int64(9007199254740993)})
@@ -103,6 +220,22 @@ func TestOceanBaseTraceReadModel(t *testing.T) {
 	require.Len(t, rows, 3)
 	require.Equal(t, fmt.Sprintf("%032x", 3), rows[0]["trace_id"])
 	require.Equal(t, json.Number("9007199254740993"), rows[0]["total_tokens"])
+	t.Run("first page preserves sorted facets and scope", func(t *testing.T) {
+		query := params
+		query.MetadataOnly = true
+		query.Limit = 1
+		for _, user := range []string{"subject", "missing"} {
+			query.User = user
+			query.scheduledSQL = false
+			baseline, err := store.readModelPage(ctx, org, query)
+			require.NoError(t, err)
+			require.Equal(t, true, baseline.(map[string]any)["supported"])
+			query.scheduledSQL = true
+			actual, err := store.readModelPage(ctx, org, query)
+			require.NoError(t, err)
+			require.Equal(t, baseline, actual)
+		}
+	})
 	t.Run("canonical_token_order_preserves_zero_and_null", func(t *testing.T) {
 		// These are verified, ready summary documents. A Session helper may
 		// represent the no-call trace as zero, but its Trace total is unknown.
@@ -160,7 +293,7 @@ func TestOceanBaseTraceReadModel(t *testing.T) {
 			return result.(map[string]any)
 		}
 		dirty := func() []map[string]any {
-			result, err := store.dirtyTraceSources(ctx, org, "scope", contextHash, "", 10, "", "", false, true)
+			result, err := store.dirtyTraceSources(ctx, org, "scope", contextHash, "", 10, "", "", false, dirtySourceOptions{topics: true})
 			require.NoError(t, err)
 			return result.(map[string]any)["data"].([]map[string]any)
 		}

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"sort"
+	"strings"
 )
 
 type traceSourceKey struct{ OrgID, SpaceID, TraceID string }
@@ -53,6 +54,7 @@ func ensureTraceReadModelSchema(ctx context.Context, db projectionSchemaExecutor
  org_id VARCHAR(255) NOT NULL, space_id VARCHAR(255) NOT NULL, trace_id VARCHAR(32) NOT NULL,
  source_revision BIGINT UNSIGNED NOT NULL, user_id VARCHAR(255) NOT NULL DEFAULT '', agent_product VARCHAR(255) NOT NULL DEFAULT '', scope_valid BOOLEAN NOT NULL DEFAULT FALSE, min_timestamp BIGINT UNSIGNED NOT NULL,
  max_timestamp BIGINT UNSIGNED NOT NULL, dirty BOOLEAN NOT NULL DEFAULT TRUE,
+ summary_limit_v1 VARCHAR(96) DEFAULT NULL,
  PRIMARY KEY(org_id,space_id,trace_id), KEY idx_source_window(org_id,space_id,min_timestamp,max_timestamp),
  KEY idx_source_dirty(org_id,space_id,dirty,trace_id)
  ) DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`, tableName(prefix, "trace_sources")),
@@ -88,10 +90,45 @@ func (ep *endpoint) dirtyTraceSources(ctx context.Context, tx *sql.Tx, rows [][]
 	query := `INSERT INTO ` + tableName(ep.cfg.TablePrefix, "trace_sources") + ` (org_id,space_id,trace_id,source_revision,user_id,agent_product,scope_valid,min_timestamp,max_timestamp,dirty)
  SELECT org_id,space_id,trace_id,1,MIN(user_id),MIN(agent_product),(COUNT(DISTINCT BINARY user_id)=1 AND MIN(user_id)<>'' AND COUNT(DISTINCT BINARY agent_product)=1 AND MIN(agent_product)<>''),MIN(timestamp),MAX(timestamp),TRUE FROM ` + ep.tracesTable + ` WHERE org_id=? AND space_id=? AND trace_id=? GROUP BY org_id,space_id,trace_id
  ON DUPLICATE KEY UPDATE source_revision=source_revision+1,user_id=VALUES(user_id),agent_product=VALUES(agent_product),scope_valid=VALUES(scope_valid),min_timestamp=VALUES(min_timestamp),max_timestamp=VALUES(max_timestamp),dirty=TRUE`
-	for _, key := range traceSourceKeys(rows) {
-		if _, err := tx.ExecContext(ctx, query, key.OrgID, key.SpaceID, key.TraceID); err != nil {
+	keys := traceSourceKeys(rows)
+	for len(keys) > 0 {
+		first := keys[0]
+		args := []any{first.OrgID, first.SpaceID, first.TraceID}
+		n := 1
+		for n < len(keys) && n < traceCoordinationBatchSize && keys[n].OrgID == first.OrgID && keys[n].SpaceID == first.SpaceID {
+			args = append(args, keys[n].TraceID)
+			n++
+		}
+		q := query
+		if n > 1 {
+			q = strings.Replace(query, "trace_id=?", "trace_id IN (?"+strings.Repeat(",?", n-1)+")", 1)
+		}
+		if _, err := tx.ExecContext(ctx, q, args...); err != nil {
 			return fmt.Errorf("dirty trace source: %w", err)
 		}
+		keys = keys[n:]
+	}
+	return nil
+}
+
+// Keys are sorted and unique. Preserve their order and acquire every
+// placeholder before writing any raw row, including across chunk boundaries.
+func lockTraceSources(ctx context.Context, tx *sql.Tx, prefix string, keys []traceSourceKey) error {
+	if !tablePrefixPattern.MatchString(prefix) {
+		return fmt.Errorf("invalid table prefix")
+	}
+	const tuple = "(?,?,?,0,0,0,TRUE)"
+	for len(keys) > 0 {
+		n := min(len(keys), traceCoordinationBatchSize)
+		args := make([]any, 0, 3*n)
+		for _, key := range keys[:n] {
+			args = append(args, key.OrgID, key.SpaceID, key.TraceID)
+		}
+		q := "INSERT INTO " + tableName(prefix, "trace_sources") + " (org_id,space_id,trace_id,source_revision,min_timestamp,max_timestamp,dirty) VALUES " + tuple + strings.Repeat(","+tuple, n-1) + " ON DUPLICATE KEY UPDATE trace_id=VALUES(trace_id)"
+		if _, err := tx.ExecContext(ctx, q, args...); err != nil {
+			return err
+		}
+		keys = keys[n:]
 	}
 	return nil
 }
@@ -99,11 +136,7 @@ func (ep *endpoint) dirtyTraceSources(ctx context.Context, tx *sql.Tx, rows [][]
 // LockTraceSource serializes ingest, reconciliation and CAS publication before
 // any raw trace writes. New placeholder rows are invisible until commit.
 func LockTraceSource(ctx context.Context, tx *sql.Tx, prefix, org, space, trace string) error {
-	if !tablePrefixPattern.MatchString(prefix) {
-		return fmt.Errorf("invalid table prefix")
-	}
-	_, err := tx.ExecContext(ctx, "INSERT INTO "+tableName(prefix, "trace_sources")+" (org_id,space_id,trace_id,source_revision,min_timestamp,max_timestamp,dirty) VALUES (?,?,?,0,0,0,TRUE) ON DUPLICATE KEY UPDATE trace_id=VALUES(trace_id)", org, space, trace)
-	return err
+	return lockTraceSources(ctx, tx, prefix, []traceSourceKey{{org, space, trace}})
 }
 
 // InitializeTraceReadModelTracking is retained as an internal test/bootstrap

@@ -69,6 +69,8 @@ func (s traceDeletionStore) purgeEvidence(ctx context.Context, tx *sql.Tx, artif
 		}
 		if purged {
 			changed = append(changed, artifact.trace)
+		} else if err = s.purgeBodyCopies(ctx, tx, optional, artifact.trace, artifact.span, nil); err != nil {
+			return err
 		}
 	}
 	for start := 0; start < len(sources); start += traceCoordinationBatchSize {
@@ -79,8 +81,11 @@ func (s traceDeletionStore) purgeEvidence(ctx context.Context, tx *sql.Tx, artif
 	}
 	changed = slices.Compact(changed)
 	for _, key := range changed {
+		if err := s.purgeBodyCopies(ctx, tx, optional, key, "", nil); err != nil {
+			return err
+		}
 		values := []any{key.OrgID, key.SpaceID, key.TraceID, key.OrgID, key.SpaceID, key.TraceID}
-		for _, table := range []string{"trace_projections", "trace_statistics", "call_statistics"} {
+		for _, table := range []string{"trace_projections", "trace_statistics", "call_statistics", w1TraceTable, w1SpanTable} {
 			if optional[table] {
 				if _, err := tx.ExecContext(ctx, "DELETE FROM "+s.table(table)+" WHERE "+storedDeletionTraceWhere, values...); err != nil {
 					return err

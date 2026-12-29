@@ -30,6 +30,8 @@ const traceListPreparedSemantics = "scoped-agent-v3"
 const traceListPreparedRowLimit = 64 << 10
 const traceListPreparedCacheLimit = 256 << 20
 const traceListPreparedCandidateLimit = 50000
+const traceListJobLimit = 8
+const traceListPreparedBatchLimit = projectionBatchLimit
 const traceListPreparedIdleSeconds = 15 * 60
 const traceListPreparedLeaseSeconds = 120
 
@@ -42,6 +44,12 @@ type traceListPrepareRequest struct {
 	To                int64          `json:"to"`
 	ProjectionContext string         `json:"projection_context"`
 	QuerySpec         map[string]any `json:"query_spec"`
+	// Kept in the stored job and its hash so older readers requiring the
+	// full window count cannot reuse a targeted manifest.
+	TargetWindow bool `json:"target_window_v1,omitempty"`
+	// Separate the opted-in manifest from old clients, without changing the
+	// worker's predicate language or accepting worker-supplied directory data.
+	AllowDirectoryRows bool `json:"allow_directory_rows,omitempty"`
 	// Opt-in changes query identity. Older readers must never receive a
 	// partial result or reuse this worker's indeterminate exclusions.
 	PartialSummaries bool `json:"partial_summaries,omitempty"`
@@ -97,6 +105,16 @@ func validateTraceListPrepare(p traceListPrepareRequest) error {
 	if p.QuerySpec == nil {
 		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list query_spec")
 	}
+	if value, present := p.QuerySpec["allow_partial_summaries"]; present {
+		if _, ok := value.(bool); !ok {
+			return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared summary option")
+		}
+	}
+	if value, present := p.QuerySpec["allow_partial_content"]; present {
+		if _, ok := value.(bool); !ok {
+			return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared partial content option")
+		}
+	}
 	for _, key := range []string{"page", "limit", "space_id", "user", "agent_uuid", "agent_product", "from", "to", "projection_context"} {
 		if _, present := p.QuerySpec[key]; present {
 			return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid query_spec duplicate scope or pagination: %s", key)
@@ -140,7 +158,7 @@ func traceListFailure(id string, j traceListJob, code int, reason string) map[st
 }
 
 var traceListMetadataKeys = func() map[string]bool {
-	keys := strings.Fields("trace_id name userId session_id environment environmentSource start_time_unix_nano end_time_unix_nano duration_ms status_code root_status root_end_time_unix_nano root_error_marked span_count usage coverage costCoverage reportedUsage rootObservationId rootSelectionReason missingParentIds input_tokens output_tokens total_tokens attributes.gen_ai.span.kind attributes.gen_ai.request.model attributes.gen_ai.usage.input_tokens attributes.gen_ai.usage.output_tokens attributes.gen_ai.usage.total_tokens attributes.langfuse.trace.tags resource.attributes.ant.agent.env resource.attributes.ant.agent.scene resource.attributes.aivision.agent.id resource.attributes.aivision.space.id resource.attributes.ant.agent.product attributes.ant.username attributes.gen_ai.tool.call.name attributes.gen_ai.operation.name attributes.gen_ai.provider.name _traceTags _sceneValues _contentComplete ioPreview sourceRevision")
+	keys := strings.Fields("trace_id name userId session_id environment environmentSource start_time_unix_nano end_time_unix_nano duration_ms status_code root_status root_end_time_unix_nano root_error_marked span_count usage coverage costCoverage reportedUsage rootObservationId rootSelectionReason missingParentIds input_tokens output_tokens total_tokens attributes.gen_ai.span.kind attributes.gen_ai.request.model attributes.gen_ai.usage.input_tokens attributes.gen_ai.usage.output_tokens attributes.gen_ai.usage.total_tokens attributes.langfuse.trace.tags resource.attributes.ant.agent.env resource.attributes.ant.agent.scene resource.attributes.aivision.agent.id resource.attributes.aivision.space.id resource.attributes.ant.agent.product attributes.ant.username attributes.gen_ai.tool.call.name attributes.gen_ai.operation.name attributes.gen_ai.provider.name _traceTags _sceneValues _contentComplete ioPreview sourceRevision summaryState _contentUnsearched")
 	result := map[string]bool{}
 	for _, key := range keys {
 		result[key] = true
@@ -301,6 +319,41 @@ func validatePartialTraceRow(p traceListPreparedRow, scope *traceListPrepareRequ
 }
 
 func validateTraceListPreparedRow(p traceListPreparedRow) error {
+	return validatePreparedRowPolicy(p, nil)
+}
+
+// Keep the wire checks outside the transaction. Resolve opt-in and match
+// semantics only against the stored request, never the worker's assumptions.
+type preparedCoverage struct {
+	limited, unsearched, unavailable bool
+}
+
+func (c preparedCoverage) validate(p traceListPreparedRow, spec map[string]any) error {
+	if !c.limited && !c.unavailable {
+		return nil
+	}
+	needsContent := traceListQueryNeedsContent(spec)
+	if c.unavailable && (spec["allow_partial_summaries"] != true || needsContent && spec["allow_partial_content"] != true) {
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid ineligible prepared row")
+	}
+	if c.unsearched && (spec["allow_partial_content"] != true || !needsContent) {
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared unsearched content")
+	}
+	if c.limited && needsContent && p.Matches {
+		return errors.NewInvalidInputf(errors.CodeInvalidInput, "incomplete prepared content")
+	}
+	return nil
+}
+
+func validatePreparedRowPolicy(p traceListPreparedRow, spec map[string]any) error {
+	var receipt preparedCoverage
+	if err := validatePreparedRowWire(p, &receipt); err != nil {
+		return err
+	}
+	return receipt.validate(p, spec)
+}
+
+func validatePreparedRowWire(p traceListPreparedRow, receipt *preparedCoverage) error {
 	if !readModelTraceID.MatchString(p.TraceID) || p.SourceRevision < 1 || p.Matches && !p.Eligible {
 		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list row identity or match")
 	}
@@ -342,6 +395,17 @@ func validateTraceListPreparedRow(p traceListPreparedRow) error {
 				return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list metadata field: %s", key)
 			}
 		}
+		// A metadata-only summary can match metadata filters, or be ruled
+		// out by one before the worker would need to search any content.
+		state, limited := row["summaryState"]
+		if limited && (state != "capacity_limited" || row["_contentComplete"] != nil && row["_contentComplete"] != false) {
+			return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared summary state")
+		}
+		unsearched, flagged := row["_contentUnsearched"]
+		if flagged && (unsearched != true || !limited || p.Matches) {
+			return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared unsearched content")
+		}
+		receipt.limited, receipt.unsearched = limited, flagged
 		if !validTraceRootEvidence(row) {
 			return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list root evidence")
 		}
@@ -350,7 +414,13 @@ func validateTraceListPreparedRow(p traceListPreparedRow) error {
 			return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list preview")
 		}
 	} else if len(p.Row) > 0 && string(p.Row) != "{}" && string(p.Row) != "null" {
-		return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid ineligible prepared row")
+		// A source outside even the compact budget cannot prove Agent
+		// membership. Persist no data and expose only a window-wide warning.
+		row, err := tracePageJSON(string(p.Row))
+		if err != nil || len(row) != 1 || row["_summaryUnavailable"] != true || len(p.Facets) > 0 || p.SortKey != "" {
+			return errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid ineligible prepared row")
+		}
+		receipt.unavailable = true
 	}
 	for key, values := range p.Facets {
 		if key != "env" && key != "scene" && key != "username" && key != "tags" || len(values) > 1000 {
@@ -373,6 +443,14 @@ func validateTraceListPreparedRow(p traceListPreparedRow) error {
 func traceListCandidateWhere(org string, p traceListPrepareRequest) (string, []any) {
 	where := "s.org_id=? AND s.space_id=? AND s.min_timestamp<? AND s.max_timestamp>=?"
 	args := []any{org, p.SpaceID, p.To * 1000000, p.From * 1000000}
+	if ids := p.targetIDs(); len(ids) > 0 {
+		// Limit the manifest as well as the revision checks. An unrelated
+		// unreadable source cannot invalidate an exact strict lookup.
+		values := "(" + placeholders(len(ids)) + ")"
+		where += " AND s.trace_id IN " + values + " AND BINARY s.trace_id IN " + values
+		args = append(args, ids...)
+		args = append(args, ids...)
+	}
 	physical := []string{}
 	if p.User != "" {
 		physical = append(physical, "BINARY s.user_id=BINARY ?")
@@ -387,6 +465,60 @@ func traceListCandidateWhere(org string, p traceListPrepareRequest) (string, []a
 	}
 	return where, args
 }
+
+// Top-level IDs and a normalized, bounded IN filter constrain the manifest.
+// A traceId search keyword is a substring and must never take this path.
+func (p traceListPrepareRequest) targetIDs() []any {
+	if !p.TargetWindow {
+		return nil
+	}
+	spec := p.QuerySpec
+	id, valid := spec["trace_id"].(string)
+	if !valid && spec["trace_id"] != nil {
+		return nil
+	}
+	alias, valid := spec["traceId"].(string)
+	if !valid && spec["traceId"] != nil {
+		return nil
+	}
+	if id == "" {
+		id = alias
+	}
+	if alias != "" && alias != id {
+		return nil
+	}
+	if id != "" {
+		return []any{id}
+	}
+	if _, ok := spec["trace_id"]; ok {
+		return nil
+	}
+	if _, ok := spec["traceId"]; ok {
+		return nil
+	}
+	filters, _ := spec["filters"].([]any)
+	for _, raw := range filters {
+		f, _ := raw.(map[string]any)
+		if f["field"] != "trace_id" || f["op"] != "in" {
+			continue
+		}
+		ids, _ := f["value"].([]any)
+		if len(ids) < 2 || len(ids) > 200 {
+			continue
+		}
+		seen := make(map[string]bool, len(ids))
+		for _, value := range ids {
+			key, _ := value.(string)
+			if key == "" || seen[key] {
+				return nil
+			}
+			seen[key] = true
+		}
+		return ids
+	}
+	return nil
+}
+
 func (s *oceanBaseStore) loadTraceListJob(ctx context.Context, tx *sql.Tx, org, space, id string, lock bool) (traceListJob, error) {
 	var j traceListJob
 	var raw string
@@ -471,6 +603,25 @@ func (s *oceanBaseStore) traceListPrepare(ctx context.Context, org string, p tra
 	if err != nil {
 		return nil, err
 	}
+	// A strict targeted request cannot succeed if one of its own sources
+	// has a current refusal. Avoid a worker lease and a second raw read.
+	if p.QuerySpec["allow_partial_summaries"] != true && len(p.targetIDs()) > 0 {
+		ready, err := ingest.TraceSummaryLimitReady(ctx, tx, s.cfg.TablePrefix)
+		if err != nil {
+			return nil, err
+		}
+		if ready {
+			where, args := traceListCandidateWhere(org, p)
+			var refused int
+			err = tx.QueryRowContext(ctx, "SELECT 1 FROM "+s.readModelTable("trace_sources")+" s WHERE "+where+" AND "+summaryLimitSQL+" LIMIT 1", append(args, generation)...).Scan(&refused)
+			if err == nil {
+				return traceListFailure(id, j, 3036, "source_metadata_payload_limit"), nil
+			}
+			if err != sql.ErrNoRows {
+				return nil, err
+			}
+		}
+	}
 	now := time.Now().Unix()
 	old, err := s.loadTraceListJob(ctx, tx, org, p.SpaceID, id, true)
 	if err != nil && err != sql.ErrNoRows {
@@ -515,7 +666,7 @@ func (s *oceanBaseStore) traceListPrepare(ctx context.Context, org string, p tra
 	if err = tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+s.readModelTable("trace_list_jobs")+" WHERE org_id=? AND space_id=?", org, p.SpaceID).Scan(&jobs); err != nil {
 		return nil, err
 	}
-	if jobs >= 8 {
+	if jobs >= traceListJobLimit {
 		var evict string
 		err = tx.QueryRowContext(ctx, "SELECT query_id FROM "+s.readModelTable("trace_list_jobs")+" WHERE org_id=? AND space_id=? AND (state<>'preparing' OR expires_at<=?) ORDER BY expires_at,created_at,query_id LIMIT 1 FOR UPDATE", org, p.SpaceID, now).Scan(&evict)
 		if err == sql.ErrNoRows {
@@ -565,31 +716,46 @@ func (s *oceanBaseStore) traceListPrepare(ctx context.Context, org string, p tra
 
 // Limit the indexed pending scan before checking scope and revision. A worker
 // that abandoned a stale snapshot may be the only remaining reader of this job.
-func (s *oceanBaseStore) traceListPending(ctx context.Context, tx *sql.Tx, org, id string, p traceListPrepareRequest, limit int) ([]map[string]any, bool, error) {
+func (s *oceanBaseStore) traceListPending(ctx context.Context, tx *sql.Tx, org, id string, p traceListPrepareRequest, limit int, generation int64, limitsReady bool) ([]map[string]any, bool, error) {
 	where, scope := traceListCandidateWhere(org, p)
-	query := "SELECT r.trace_id,r.source_revision,s.trace_id IS NULL FROM (SELECT trace_id,source_revision FROM " + s.readModelTable("trace_list_rows") +
+	columns := "r.trace_id,r.source_revision,CASE WHEN s.dirty=FALSE AND s.scope_valid=TRUE THEN s.trace_id END AS reusable_id,CASE WHEN s.trace_id IS NULL THEN r.trace_id END AS obsolete"
+	args := append([]any{org, p.SpaceID, id, limit}, scope...)
+	if limitsReady {
+		columns += ",CASE WHEN " + summaryLimitSQL + " THEN s.trace_id END AS limited_id"
+		args = append([]any{generation}, args...)
+	}
+	query := "SELECT " + columns + " FROM (SELECT trace_id,source_revision FROM " + s.readModelTable("trace_list_rows") +
 		" WHERE org_id=? AND space_id=? AND query_id=? AND prepared=FALSE ORDER BY trace_id LIMIT ?) r LEFT JOIN " + s.readModelTable("trace_sources") +
 		" s ON s.trace_id=r.trace_id AND s.source_revision=r.source_revision AND " + where + " ORDER BY r.trace_id"
-	args := append([]any{org, p.SpaceID, id, limit}, scope...)
-	rows, err := tx.QueryContext(ctx, query, args...)
+	rows, err := scanReadModelRows(ctx, tx, query, args...)
 	if err != nil {
 		return nil, false, err
 	}
-	defer rows.Close()
-	batch := make([]map[string]any, 0, limit)
-	for rows.Next() {
-		var trace string
-		var revision int64
-		var stale bool
-		if err := rows.Scan(&trace, &revision, &stale); err != nil {
-			return nil, false, err
-		}
-		if stale {
+	reusable := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		if row["obsolete"] != nil {
 			return nil, true, nil
 		}
-		batch = append(batch, map[string]any{"trace_id": trace, "source_revision": revision})
+		// Driver text and binary protocols must expose the same integer
+		// revision to a worker. Never attach a projection to a malformed ID.
+		revision, err := asInt64(row["source_revision"])
+		if err != nil || revision < 1 {
+			return nil, false, errors.NewInternalf(errors.CodeInternal, "invalid manifest source revision")
+		}
+		row["source_revision"] = revision
+		if row["limited_id"] != nil {
+			row["summary_unavailable"] = true
+		} else if row["reusable_id"] != nil {
+			reusable = append(reusable, row)
+		}
+		delete(row, "obsolete")
+		delete(row, "limited_id")
+		delete(row, "reusable_id")
 	}
-	return batch, false, rows.Err()
+	if err := s.traceListReuseProjections(ctx, tx, org, p, reusable, projectionBatchPayloadLimit-(128<<10)); err != nil {
+		return nil, false, err
+	}
+	return rows, false, nil
 }
 
 func (s *oceanBaseStore) traceListWork(ctx context.Context, org, space, projection, worker string, limit int) (any, error) {
@@ -606,6 +772,30 @@ func (s *oceanBaseStore) traceListWork(ctx context.Context, org, space, projecti
 		return readModelUnsupported("projection_maintenance_unavailable"), nil
 	}
 	now := time.Now().Unix()
+	// An abandoned manifest may be first in line even after its source
+	// changed. Retire at most one space's worth of stale leases per poll.
+	for attempt := 0; attempt < traceListJobLimit; attempt++ {
+		job, stale, err := s.claimTraceListWork(ctx, tx, org, space, projection, worker, limit, generation, now)
+		if err != nil {
+			return nil, err
+		}
+		if stale {
+			continue
+		}
+		if job != nil || attempt != 0 {
+			if err = tx.Commit(); err != nil {
+				return nil, err
+			}
+		}
+		return map[string]any{"supported": true, "contract": traceListPreparedContract, "max_items": traceListPreparedBatchLimit, "job": job}, nil
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	return map[string]any{"supported": true, "contract": traceListPreparedContract, "max_items": traceListPreparedBatchLimit, "job": nil}, nil
+}
+
+func (s *oceanBaseStore) claimTraceListWork(ctx context.Context, tx *sql.Tx, org, space, projection, worker string, limit int, generation, now int64) (any, bool, error) {
 	var id string
 	// Order by time of arrival or last service. Add the lease duration to
 	// created_at to compare it with lease_until. Unclaimed jobs win ties,
@@ -613,55 +803,63 @@ func (s *oceanBaseStore) traceListWork(ctx context.Context, org, space, projecti
 	query := "SELECT query_id FROM " + s.readModelTable("trace_list_jobs") +
 		" WHERE org_id=? AND space_id=? AND projection_context=? AND state='preparing' AND maintenance_generation=? AND expires_at>? AND (lease_until<? OR worker_id=?)" +
 		" ORDER BY CASE WHEN lease_until=0 THEN created_at+? ELSE lease_until END,lease_until,created_at,query_id LIMIT 1 FOR UPDATE"
-	err = tx.QueryRowContext(ctx, query, org, space, projection, generation, now, now, worker, traceListPreparedLeaseSeconds).Scan(&id)
+	err := tx.QueryRowContext(ctx, query, org, space, projection, generation, now, now, worker, traceListPreparedLeaseSeconds).Scan(&id)
 	if err == sql.ErrNoRows {
-		return map[string]any{"supported": true, "contract": traceListPreparedContract, "job": nil}, nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	j, err := s.loadTraceListJob(ctx, tx, org, space, id, false)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	var random [32]byte
 	if _, err = rand.Read(random[:]); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	token := hex.EncodeToString(random[:])
 	if _, err = tx.ExecContext(ctx, "UPDATE "+s.readModelTable("trace_list_jobs")+" SET lease_token=?,lease_until=?,worker_id=? WHERE org_id=? AND space_id=? AND query_id=?", token, now+traceListPreparedLeaseSeconds, worker, org, space, id); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	rows, stale, err := s.traceListPending(ctx, tx, org, id, j.Request, limit)
+	limitsReady := false
+	if j.Request.QuerySpec["allow_partial_summaries"] == true {
+		limitsReady, err = ingest.TraceSummaryLimitReady(ctx, tx, s.cfg.TablePrefix)
+		if err != nil {
+			return nil, false, err
+		}
+	}
+	rows, stale, err := s.traceListPending(ctx, tx, org, id, j.Request, limit, generation, limitsReady)
 	if err != nil {
-		return nil, err
+		return nil, false, err
+	}
+	if stale && len(j.Request.targetIDs()) > 0 {
+		// Retire abandoned exact lookups without renewing them. A request
+		// for the same ID can refresh its manifest against the new revision.
+		_, err = tx.ExecContext(ctx, "UPDATE "+s.readModelTable("trace_list_jobs")+" SET expires_at=?,lease_until=0,lease_token='',worker_id='' WHERE org_id=? AND space_id=? AND query_id=?", now, org, space, id)
+		return nil, true, err
 	}
 	if stale {
 		j, err = s.refreshTraceListManifest(ctx, tx, org, id, j, generation, j.Expires)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if j.State != "preparing" {
-			if err = tx.Commit(); err != nil {
-				return nil, err
-			}
-			return map[string]any{"supported": true, "contract": traceListPreparedContract, "job": nil}, nil
+			return nil, true, nil
 		}
-		rows, stale, err = s.traceListPending(ctx, tx, org, id, j.Request, limit)
+		rows, stale, err = s.traceListPending(ctx, tx, org, id, j.Request, limit, generation, limitsReady)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if stale {
-			return nil, errors.NewInternalf(errors.CodeInternal, "prepared candidate manifest changed under maintenance lock")
+			return nil, false, errors.NewInternalf(errors.CodeInternal, "prepared candidate manifest changed under maintenance lock")
 		}
 	}
-	if err := s.traceListReuseProjections(ctx, tx, org, j.Request, rows, projectionBatchPayloadLimit-(128<<10)); err != nil {
-		return nil, err
-	}
-	if err = tx.Commit(); err != nil {
-		return nil, err
-	}
 	job := traceListScope(j.Request)
+	job["summary_isolation"] = true
+	if limitsReady {
+		job["summary_limit_version"] = "v1"
+	}
 	job["scope"] = traceListScope(j.Request)
 	job["query_spec"] = j.Request.QuerySpec
 	job["query_id"] = id
@@ -670,7 +868,7 @@ func (s *oceanBaseStore) traceListWork(ctx context.Context, org, space, projecti
 	job["compact_nonmatch"] = true
 	job["partial_summaries"] = j.Request.PartialSummaries
 	job["candidates"] = rows
-	return map[string]any{"supported": true, "contract": traceListPreparedContract, "job": job}, nil
+	return job, false, nil
 }
 
 // The maintenance fence and job lock cover the entire publication. Check all
@@ -704,7 +902,7 @@ func (s *oceanBaseStore) traceListPublicationState(ctx context.Context, tx *sql.
 }
 
 func (s *oceanBaseStore) traceListPublish(ctx context.Context, org string, p traceListPublishRequest) (any, error) {
-	if p.SpaceID == "" || len(p.SpaceID) > 255 || !projectionContextPattern.MatchString(p.QueryID) || p.LeaseToken == "" || len(p.LeaseToken) > 64 || p.MaintenanceGeneration < 1 || len(p.Rows) > 25 || len(p.Rows) == 0 && p.Failure == nil {
+	if p.SpaceID == "" || len(p.SpaceID) > 255 || !projectionContextPattern.MatchString(p.QueryID) || p.LeaseToken == "" || len(p.LeaseToken) > 64 || p.MaintenanceGeneration < 1 || len(p.Rows) > traceListPreparedBatchLimit || len(p.Rows) == 0 && p.Failure == nil {
 		return nil, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared publication")
 	}
 	if p.Failure != nil && (p.Failure.Code != 3035 && p.Failure.Code != 3036 || p.Failure.Reason == "" || len(p.Failure.Reason) > 255) {
@@ -713,15 +911,16 @@ func (s *oceanBaseStore) traceListPublish(ctx context.Context, org string, p tra
 	if p.Failure != nil && (!readModelTraceID.MatchString(p.Failure.TraceID) || p.Failure.SourceRevision < 1) {
 		return nil, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared failure source")
 	}
-	seen := map[string]bool{}
+	coverage := make(map[string]preparedCoverage, len(p.Rows))
 	for _, row := range p.Rows {
-		if err := validateTraceListPreparedRow(row); err != nil {
+		var receipt preparedCoverage
+		if err := validatePreparedRowWire(row, &receipt); err != nil {
 			return nil, err
 		}
-		if seen[row.TraceID] {
+		if _, seen := coverage[row.TraceID]; seen {
 			return nil, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid duplicate prepared trace")
 		}
-		seen[row.TraceID] = true
+		coverage[row.TraceID] = receipt
 	}
 	tx, err := s.beginReadModel(ctx, false)
 	if err != nil {
@@ -749,6 +948,11 @@ func (s *oceanBaseStore) traceListPublish(ctx context.Context, org string, p tra
 	}
 	if j.State != "preparing" || j.Expires <= now || j.Lease != p.LeaseToken || j.LeaseUntil <= now {
 		return readModelUnsupported("preparation_lease_expired"), nil
+	}
+	for _, row := range p.Rows {
+		if err := coverage[row.TraceID].validate(row, j.Request.QuerySpec); err != nil {
+			return nil, err
+		}
 	}
 	if p.Failure != nil && p.Failure.TraceID != "" {
 		var revision, current int64
@@ -796,10 +1000,11 @@ func (s *oceanBaseStore) traceListPublish(ctx context.Context, org string, p tra
 				return readModelUnsupported("source_revision_changed"), nil
 			}
 		}
-		// A selective filter can reject all 25 rows in a lease. After
+		// A selective filter can reject all rows in a lease. After
 		// revision and scope checks, ordinary misses with the same encoded
 		// size have identical writes. Partial and unknown rows stay separate.
 		misses := make(map[int][]any)
+		args := make([]any, 0, 8*len(p.Rows)+3)
 		for _, row := range p.Rows {
 			if row.SummaryState != "" {
 				if err := validatePartialTraceRow(row, &j.Request); err != nil {
@@ -812,14 +1017,15 @@ func (s *oceanBaseStore) traceListPublish(ctx context.Context, org string, p tra
 			// Nonmatches still count toward progress and window eligibility.
 			// After validation and CAS, retain only that envelope. Page and
 			// facet queries never consume the discarded display data.
-			var key, canonical, facets any
-			if row.Matches {
-				key, _ = hex.DecodeString(row.SortKey)
-				canonical = string(row.Row)
-				encoded, _ := json.Marshal(row.Facets)
-				facets = string(encoded)
-			} else {
+			if !row.Matches {
 				row.Row, row.Facets, row.SortKey = nil, nil, ""
+				// A refusal is a coverage receipt, not a proven negative.
+				switch receipt := coverage[row.TraceID]; {
+				case receipt.unsearched:
+					row.Row = json.RawMessage(`{"_contentUnsearched":true}`)
+				case receipt.unavailable:
+					row.Row = json.RawMessage(`{"_summaryUnavailable":true}`)
+				}
 			}
 			raw, _ := json.Marshal(row)
 			if j.Bytes+int64(len(raw)) > traceListPreparedCacheLimit {
@@ -828,9 +1034,23 @@ func (s *oceanBaseStore) traceListPublish(ctx context.Context, org string, p tra
 				j.FailureCode = 3036
 				break
 			}
-			if row.Eligible && !row.Matches && row.SummaryState == "" {
+			if row.Eligible && !row.Matches && row.SummaryState == "" && len(row.Row) == 0 {
 				misses[len(raw)] = append(misses[len(raw)], row.TraceID)
+			} else if row.SummaryState == "" {
+				facets, _ := json.Marshal(row.Facets)
+				canonical := string(row.Row)
+				if canonical == "" {
+					canonical = "{}"
+				}
+				args = append(args, row.TraceID, row.SourceRevision, row.Eligible, row.Matches, row.SortKey, canonical, string(facets), len(raw))
 			} else {
+				var key, canonical, facets any
+				if row.Matches {
+					key, _ = hex.DecodeString(row.SortKey)
+					canonical = string(row.Row)
+					encoded, _ := json.Marshal(row.Facets)
+					facets = string(encoded)
+				}
 				_, err = tx.ExecContext(ctx, "UPDATE "+s.readModelTable("trace_list_rows")+" SET prepared=TRUE,eligible=?,matches_query=?,summary_state=?,sort_key=?,row_json=?,facets_json=?,encoded_bytes=? WHERE org_id=? AND space_id=? AND query_id=? AND trace_id=?", row.Eligible, row.Matches, row.SummaryState, key, canonical, facets, len(raw), org, p.SpaceID, p.QueryID, row.TraceID)
 				if err != nil {
 					return nil, err
@@ -838,6 +1058,26 @@ func (s *oceanBaseStore) traceListPublish(ctx context.Context, org string, p tra
 			}
 			j.Prepared++
 			j.Bytes += int64(len(raw))
+		}
+		if count := len(args) / 8; count > 0 {
+			// Update only the existing, revision-checked manifest. Keep binary
+			// sort keys in hex until assignment to avoid connection collation.
+			values := "SELECT ? AS trace_id,? AS source_revision,? AS eligible,? AS matches_query,? AS sort_hex,? AS row_json,? AS facets_json,? AS encoded_bytes" +
+				strings.Repeat(" UNION ALL SELECT ?,?,?,?,?,?,?,?", count-1)
+			query := "UPDATE " + s.readModelTable("trace_list_rows") + " r JOIN (" + values + ") v ON v.trace_id=r.trace_id AND v.source_revision=r.source_revision" +
+				" SET r.prepared=TRUE,r.eligible=v.eligible,r.matches_query=v.matches_query,r.sort_key=UNHEX(v.sort_hex),r.row_json=v.row_json,r.facets_json=v.facets_json,r.encoded_bytes=v.encoded_bytes" +
+				" WHERE r.org_id=? AND r.space_id=? AND r.query_id=? AND r.prepared=FALSE"
+			result, err := tx.ExecContext(ctx, query, append(args, org, p.SpaceID, p.QueryID)...)
+			if err != nil {
+				return nil, err
+			}
+			updated, err := result.RowsAffected()
+			if err != nil {
+				return nil, err
+			}
+			if updated != int64(count) {
+				return readModelUnsupported("source_revision_changed"), nil
+			}
 		}
 		for size, ids := range misses {
 			args := append([]any{size, org, p.SpaceID, p.QueryID}, ids...)
@@ -919,15 +1159,42 @@ func (s *oceanBaseStore) traceListPage(ctx context.Context, org, space, id strin
 	table := s.readModelTable("trace_list_rows")
 	scope := "org_id=? AND space_id=? AND query_id=?"
 	args := []any{org, space, id}
-	var total, windowTotal, prepared, partial, unknown int
+	var partial, unknown int
 	var facetBytes int64
-	if err = tx.QueryRowContext(ctx, "SELECT COALESCE(SUM(matches_query),0),COALESCE(SUM(eligible),0),COALESCE(SUM(prepared),0),COALESCE(SUM(OCTET_LENGTH(facets_json)),0),COALESCE(SUM(summary_state<>''),0),COALESCE(SUM(summary_state='unknown'),0) FROM "+table+" WHERE "+scope, args...).Scan(&total, &windowTotal, &prepared, &facetBytes, &partial, &unknown); err != nil {
+	var total, windowTotal, prepared, unsearched int
+	partialContent := j.Request.QuerySpec["allow_partial_content"] == true
+	counts := "SELECT COALESCE(SUM(matches_query),0),COALESCE(SUM(eligible),0),COALESCE(SUM(prepared),0),COALESCE(SUM(OCTET_LENGTH(facets_json)),0),COALESCE(SUM(summary_state<>''),0),COALESCE(SUM(summary_state='unknown'),0)"
+	dest := []any{&total, &windowTotal, &prepared, &facetBytes, &partial, &unknown}
+	var missingSummary int
+	allowSummaries := j.Request.QuerySpec["allow_partial_summaries"] == true
+	if allowSummaries {
+		counts += ",COALESCE(MAX(CASE WHEN prepared=TRUE AND eligible=FALSE AND JSON_UNQUOTE(JSON_EXTRACT(row_json,'$._summaryUnavailable'))='true' THEN 1 ELSE 0 END),0)"
+		dest = append(dest, &missingSummary)
+	}
+	if partialContent {
+		// Count across the verified window, never just the current page.
+		// Keep the normal metadata path free of per-row JSON extraction.
+		counts += ",COALESCE(SUM(CASE WHEN prepared=TRUE AND eligible=TRUE AND matches_query=FALSE AND JSON_UNQUOTE(JSON_EXTRACT(row_json,'$._contentUnsearched'))='true' THEN 1 ELSE 0 END),0)"
+		dest = append(dest, &unsearched)
+	}
+	if err = tx.QueryRowContext(ctx, counts+" FROM "+table+" WHERE "+scope, args...).Scan(dest...); err != nil {
 		return nil, err
 	}
 	if prepared != j.Total {
 		return traceListFailure(id, j, 3035, "preparation_incomplete"), nil
 	}
-	pageArgs := append(append([]any{}, args...), limit, (page-1)*limit)
+	directory := directoryPage{limit: limit, offset: (page - 1) * limit}
+	if p, ok := j.Request.directoryParams(page, limit); ok && missingSummary > 0 {
+		keys := "SELECT trace_id,JSON_UNQUOTE(JSON_EXTRACT(row_json,'$.start_time_unix_nano')) FROM " + table +
+			" WHERE " + scope + " AND matches_query=TRUE ORDER BY sort_key ASC,BINARY trace_id ASC"
+		directory, err = s.traceDirectoryPage(ctx, tx, org, p, generation, id, keys, args)
+		if err != nil {
+			return nil, err
+		}
+		total += directory.total
+		windowTotal += directory.total
+	}
+	pageArgs := append(append([]any{}, args...), directory.limit, directory.offset)
 	rows, err := scanReadModelRows(ctx, tx, "SELECT row_json,source_revision FROM "+table+" WHERE "+scope+" AND matches_query=TRUE ORDER BY sort_key ASC,BINARY trace_id ASC LIMIT ? OFFSET ?", pageArgs...)
 	if err != nil {
 		return nil, err
@@ -952,7 +1219,7 @@ func (s *oceanBaseStore) traceListPage(ctx context.Context, org, space, id strin
 		return nil, err
 	}
 	result := traceListEnvelope(id, j)
-	result["data"] = data
+	result["data"] = directory.merge(data)
 	result["facets"] = facets
 	meta := traceListScope(j.Request)
 	meta["contract"] = traceListPreparedContract
@@ -966,7 +1233,26 @@ func (s *oceanBaseStore) traceListPage(ctx context.Context, org, space, id strin
 	meta["page"] = page
 	meta["limit"] = limit
 	meta["totalItems"] = total
+	if directory.total > 0 {
+		meta["directoryItems"] = directory.total
+	}
+	if allowSummaries {
+		meta["summaryCoverageComplete"] = missingSummary == 0 && unknown == 0
+	}
 	meta["windowTotalItems"] = windowTotal
+	if ids := j.Request.targetIDs(); len(ids) > 0 {
+		// The count covers only this manifest. It cannot answer an
+		// unfiltered window count request.
+		if len(ids) == 1 {
+			meta["windowTraceId"] = ids[0]
+		} else {
+			meta["windowTraceIds"] = ids
+		}
+	}
+	if partialContent {
+		meta["contentSearchComplete"] = unsearched == 0 && missingSummary == 0 && unknown == 0
+		meta["unsearchedContentItems"] = unsearched
+	}
 	if len(unavailable) > 0 {
 		meta["unavailableFacets"] = unavailable
 	}
@@ -1088,6 +1374,16 @@ func (h *handler) traceListPreparedAction(r *http.Request, ctx context.Context, 
 					return nil, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared list limit")
 				}
 			}
+			version := r.URL.Query()["target_window"]
+			if len(version) > 0 && (len(version) != 1 || version[0] != "v1") {
+				return nil, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid target_window version")
+			}
+			p.TargetWindow = len(version) > 0
+			directory := r.URL.Query()["allow_directory_rows"]
+			if len(directory) > 0 && (len(directory) != 1 || directory[0] != "true") {
+				return nil, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid allow_directory_rows")
+			}
+			p.AllowDirectoryRows = len(directory) > 0
 			return h.backend.traceListPrepare(ctx, org, p)
 		}
 		var p traceListPublishRequest
@@ -1136,10 +1432,38 @@ func (h *handler) traceListPreparedAction(r *http.Request, ctx context.Context, 
 	if q.Get("limit") != "" {
 		limit, _ = strconv.Atoi(q.Get("limit"))
 	}
-	if q.Get("space_id") == "" || len(q.Get("space_id")) > 255 || !projectionContextPattern.MatchString(q.Get("projection_context")) || q.Get("worker_id") == "" || len(q.Get("worker_id")) > 255 || limit < 1 || limit > 25 {
+	if q.Get("space_id") == "" || len(q.Get("space_id")) > 255 || !projectionContextPattern.MatchString(q.Get("projection_context")) || q.Get("worker_id") == "" || len(q.Get("worker_id")) > 255 || limit < 1 || limit > traceListPreparedBatchLimit {
 		return nil, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid prepared worker request")
 	}
 	return h.backend.traceListWork(ctx, org, q.Get("space_id"), q.Get("projection_context"), q.Get("worker_id"), limit)
+}
+
+func traceListQueryNeedsContent(spec map[string]any) bool {
+	if value, ok := spec["input_keyword"].(string); ok && value != "" {
+		return true
+	}
+	searchType, present := spec["searchType"]
+	if !present {
+		searchType = spec["search_type"]
+	}
+	if value, ok := spec["keyword"].(string); ok && value != "" && (searchType == "input" || searchType == "output") {
+		return true
+	}
+	// The worker sends normalized filter objects. Inspect exact field names:
+	// Token metadata and predicate values can contain "input" or "result"
+	// without requiring full IO. Keep preview/content requirements aligned with
+	// the consumer; any-observation tool predicates still require raw sources.
+	filters, _ := spec["filters"].([]any)
+	for _, item := range filters {
+		filter, _ := item.(map[string]any)
+		field, _ := filter["field"].(string)
+		switch field {
+		case "attributes.gen_ai.input.messages", "attributes.gen_ai.output.messages", "ioPreview",
+			"attributes.gen_ai.tool.call.arguments", "attributes.gen_ai.tool.call.result":
+			return true
+		}
+	}
+	return false
 }
 
 // Match the worker's observation gate before selecting any display data.
@@ -1212,7 +1536,7 @@ func traceListKeywordComplete(row map[string]any, keys string) bool {
 	return row["_contentComplete"] == nil
 }
 
-// Read up to 25 clean projections in two statements under the maintenance
+// Read one batch of clean projections in two statements under the maintenance
 // fence. Both stages bind each Trace to its manifest revision and require the
 // entire source to lie inside the window. All misses retain the raw fallback.
 func (s *oceanBaseStore) traceListReuseProjections(ctx context.Context, tx *sql.Tx, org string, p traceListPrepareRequest, candidates []map[string]any, budget int64) error {
@@ -1290,16 +1614,27 @@ func (s *oceanBaseStore) traceListReuseProjections(ctx context.Context, tx *sql.
 		columns += ",p." + ingest.TraceProjectionRowKeysColumn + ",(" + keyword + ")"
 		where += " AND OCTET_LENGTH(p.input_text)+OCTET_LENGTH(p.output_text)<=2097152"
 	}
-	query := func(selectSQL string, batch []map[string]any, args []any) (string, []any) {
+	// Repeat the measured widths with the selected revisions. A changed
+	// row falls back to the worker without consuming the rest of the budget.
+	sizes := map[string]int64{}
+	query := func(selectSQL string, batch []map[string]any, args []any, bindSize bool) (string, []any) {
 		args = append(args, scope...)
+		fields, tuple := "p.trace_id,p.source_revision", "(?,?),"
+		if bindSize {
+			fields += "," + sizeSQL
+			tuple = "(?,?,?),"
+		}
 		for _, item := range batch {
 			args = append(args, item["trace_id"], item["source_revision"])
+			if bindSize {
+				id, _ := item["trace_id"].(string)
+				args = append(args, sizes[id])
+			}
 		}
-		pairs := strings.TrimSuffix(strings.Repeat("(?,?),", len(batch)), ",")
-		return "SELECT p.trace_id," + selectSQL + from + where + " AND (p.trace_id,p.source_revision) IN (" + pairs + ")", args
+		pairs := strings.TrimSuffix(strings.Repeat(tuple, len(batch)), ",")
+		return "SELECT p.trace_id," + selectSQL + from + where + " AND (" + fields + ") IN (" + pairs + ")", args
 	}
-	check, args := query(sizeSQL+" AS size", candidates, nil)
-	sizes := map[string]int64{}
+	check, args := query(sizeSQL+" AS size", candidates, nil, false)
 	if err := scanReadModelRowsEach(ctx, tx, check, args, func(values map[string]any) error {
 		size, err := asInt64(values["size"])
 		if err != nil {
@@ -1327,7 +1662,7 @@ func (s *oceanBaseStore) traceListReuseProjections(ctx context.Context, tx *sql.
 	if len(selected) == 0 {
 		return nil
 	}
-	fetch, args := query(columns, selected, keywordArgs)
+	fetch, args := query(columns, selected, keywordArgs, true)
 	rows, err := tx.QueryContext(ctx, fetch, args...)
 	if err != nil {
 		return err
@@ -1372,11 +1707,11 @@ func (s *oceanBaseStore) traceListReuseProjections(ctx context.Context, tx *sql.
 			delete(row, "_contentIndexV1")
 			_, input := row["attributes.gen_ai.input.messages"]
 			_, output := row["attributes.gen_ai.output.messages"]
-			if complete, present := row["_contentComplete"]; !input || !output || present && complete != true {
+			if complete, present := row["_contentComplete"]; !input || !output || (present || p.QuerySpec["allow_partial_content"] == true) && complete != true {
 				continue
 			}
 		} else if keyword != "" {
-			if !traceListKeywordComplete(row, keys) {
+			if !traceListKeywordComplete(row, keys) || p.QuerySpec["allow_partial_content"] == true && row["_contentComplete"] != true {
 				continue
 			}
 			row["_contentComplete"] = true

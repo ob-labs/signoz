@@ -12,6 +12,13 @@ strings before inserting display references. A failed write rolls back the span
 and media together, allowing existing OTLP retries. Deterministic identifiers
 include organization, space, Agent, Trace, Span, direction, MIME and byte hash.
 Retries deduplicate within that scope. Large integers are parsed with UseNumber.
+For either a decoded attachment or an exact source larger than 7.5 MiB, the
+writer reserves an empty LONGBLOB and appends binary parameters of at most
+7.5 MiB in the same transaction. It checks the stored byte count before
+returning a reference. A retry with the same content-addressed ID skips
+appends when the existing length matches. The row format, read path and
+deletion keys stay unchanged. No global packet setting is modified.
+
 Only explicit content/message containers are traversed. Native OpenAI
 `input_file` / `file.file_data`, Anthropic source blocks and MCP `resource.blob`
 use the same projection; file names and resource URIs never trigger reads. URLs are never fetched.
@@ -46,6 +53,9 @@ Limits: 16 MiB decoded bytes per file, 100 MiB active binary bytes per
 organization/space, 30 days binary retention, and a default 64 MiB OTLP request
 body. AI Vision's Nginx frontend matches that request allowance only on
 `/api/public/otel/v1/traces`; its ordinary API routes retain a 32 MiB cap.
+The opt-in [W1 write profile](TRACE_WRITE_ISOLATION.md) checks envelope,
+Span and attribute limits before media storage. A file that fits the media
+limit may still exceed the inline request or attribute limit.
 A space quota lock serializes concurrent admission. Retries and expired-record
 reactivation obey quota. Hourly cleanup removes bounded batches of expired
 binary rows. Exact originals survive while their owning Trace exists; orphaned
@@ -65,8 +75,10 @@ temporary tables. It verifies a real 16 MiB write/read, exact originals,
 rollback, deduplication, removal of Base64 from both display copies, and quota
 admission at 96 MiB, exactly 100 MiB, and over the limit. At full quota it also
 commits an inline-media span with input/output captions, budget descriptors and
-exact source restoration pointers without increasing active binary storage. Run against an isolated
-database whose `max_allowed_packet` is at least 64 MiB:
+exact source restoration pointers without increasing active binary storage.
+Run against an isolated database. The test logs `@@max_allowed_packet` and
+the byte counts. On seekdb, exercise the 16 MiB packet setting with both
+non-UTF-8 binary data and a Base64 original larger than the packet limit.
 
 ```sh
 go test ./pkg/ingest -run '^TestOceanBaseTraceMediaTransactionAndBoundary$' -count=1 -v

@@ -22,12 +22,16 @@ func pilotExecutedToolSQL(condition string) string {
 }
 
 func (store *oceanBaseStore) pilotStatusProjection(source string) string {
+	return strings.Replace(nativeSpanProjection, "status_code,", store.pilotStatusSQL(source)+" AS status_code,", 1)
+}
+
+func (store *oceanBaseStore) pilotStatusSQL(source string) string {
 	text := func(table, field, key string) string {
 		return `NULLIF(JSON_UNQUOTE(JSON_EXTRACT(` + table + `.` + field + `, '$."` + key + `"')), '')`
 	}
 	attrs := func(key string) string { return text(source, "attributes", key) }
 	log := func(key string) string { return text("evidence", ingest.LogQueryAttributesColumn, key) }
-	status := `CASE WHEN ` + source + `.status_code = 0 AND ` +
+	return `CASE WHEN ` + source + `.status_code = 0 AND ` +
 		text(source, "resource_attributes", "service.namespace") + ` = 'loongsuite-pilot' AND ` +
 		source + `.session_id <> '' AND ` + source + `.span_id <> '' AND ` + source + `.trace_id <> '' AND ` +
 		attrs("gen_ai.tool.call.id") + ` IS NOT NULL THEN COALESCE((
@@ -47,8 +51,7 @@ func (store *oceanBaseStore) pilotStatusProjection(source string) string {
 		AND ` + log("gen_ai.turn.id") + ` = ` + attrs("gen_ai.turn.id") + `
 		AND ` + log("gen_ai.tool.call.id") + ` = ` + attrs("gen_ai.tool.call.id") + `
 		AND ` + log("tool_name") + ` = ` + attrs("gen_ai.tool.name") + `
-	), 0) ELSE ` + source + `.status_code END AS status_code,`
-	return strings.Replace(nativeSpanProjection, "status_code,", status, 1)
+	), 0) ELSE ` + source + `.status_code END`
 }
 
 func pilotToolConditionSQL(eventName, legacy string) string {

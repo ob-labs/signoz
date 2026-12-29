@@ -98,6 +98,8 @@ func TestOperationPageKeepsUnselectedAgentCompletenessGate(t *testing.T) {
 	defer db.Close()
 	store := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
 	expectOperationReadGate(mock, 1, 0)
+	// No matching raw provenance can be established in this snapshot.
+	mock.ExpectQuery("SELECT i.trace_id,i.span_count").WillReturnRows(ownerProbeRows())
 	mock.ExpectRollback()
 	value, e := store.traceOperationPage(context.Background(), "org", windowTestParams(), 10)
 	require.NoError(t, e)

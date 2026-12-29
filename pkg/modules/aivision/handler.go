@@ -43,13 +43,17 @@ type Handler interface {
 	Dashboard(http.ResponseWriter, *http.Request)
 }
 type handler struct {
-	backend *oceanBaseStore
-	cfg     config
-	logger  *slog.Logger
+	isolated       bool
+	trialAdmission bool
+	scheduled      bool
+	backend        *oceanBaseStore
+	cfg            config
+	logger         *slog.Logger
 }
 
 func NewHandler(module *Module) Handler {
-	return &handler{backend: module.store, cfg: module.store.cfg, logger: module.logger}
+	trial, scheduled := traceAdmissionModes(module.store.db != nil)
+	return &handler{trialAdmission: trial, scheduled: scheduled, isolated: module.store.isolatedSQL, backend: module.store, cfg: module.store.cfg, logger: module.logger}
 }
 
 // The main authentication middleware owns organization selection. Neither
@@ -226,13 +230,33 @@ func (h *handler) SpanBatch(response http.ResponseWriter, request *http.Request)
 		writeAPIError(response, http.StatusBadRequest, "bad_data", "span_ids requires 1 to 200 items")
 		return
 	}
-	if !acquireTraceQuery(response) {
-		return
-	}
-	defer releaseTraceQuery()
 	ctx, cancel := context.WithTimeout(request.Context(), h.cfg.QueryTimeout)
 	defer cancel()
-	result, err := h.backend.getSpanBatch(ctx, orgID, params)
+	slot := spanQueryResponse{ResponseWriter: response}
+	class := &bulkReads
+	if h.trialAdmission && h.backend.bodyReads != nil && scopedSpanAgent(params) != "" {
+		class = &interactiveReads
+		if h.scheduled {
+			class = &pointReads
+		}
+	}
+	if !h.admitTrace(ctx, &slot, class) {
+		return
+	}
+	defer slot.release()
+	var lease bodyLease
+	defer lease.release()
+	result, err := h.backend.readSpanBatch(ctx, orgID, params, &lease)
+	// Neither the proof of an oversized field nor the 413 response needs
+	// a reader permit once the SQL operation has returned.
+	if h.isolated && errors.Is(err, errSpanBodyLimit) {
+		slot.release()
+	}
+	if lease.gate != nil {
+		response = &slot
+	} else if h.trialAdmission && (class == &interactiveReads || class == &pointReads) && err == nil {
+		response = &smallTraceResponse{slot: &slot}
+	}
 	if err != nil {
 		h.writeBackendError(response, err)
 		return
@@ -272,12 +296,19 @@ func (h *handler) TraceDetail(response http.ResponseWriter, request *http.Reques
 	params.TracePreview = request.URL.Query().Get("view") == "preview"
 	params.BoundedContent = request.URL.Query().Get("view") == "" && request.URL.Query().Get("media_view") == "1" &&
 		request.URL.Query().Get("bounded_content") == "1"
-	if !acquireTraceQuery(response) {
-		return
-	}
-	defer releaseTraceQuery()
 	ctx, cancel := context.WithTimeout(request.Context(), h.cfg.QueryTimeout)
 	defer cancel()
+	slot := spanQueryResponse{ResponseWriter: response}
+	class := &bulkReads
+	if params.TraceOutline || request.URL.Query().Get("view") == "count" {
+		class = &interactiveReads
+	} else if h.scheduled && !params.TracePreview {
+		class = &rawReads
+	}
+	if !h.admitTrace(ctx, &slot, class) {
+		return
+	}
+	defer slot.release()
 	if request.URL.Query().Get("view") == "count" {
 		result, err := h.backend.getTraceSpanCount(ctx, orgID, traceID, params)
 		if err != nil {
@@ -315,6 +346,11 @@ func (h *handler) TraceDetail(response http.ResponseWriter, request *http.Reques
 	} else if err := h.backend.enrichTraceMedia(ctx, orgID, result.Spans); err != nil {
 		h.writeBackendError(response, err)
 		return
+	}
+	// Media restoration/enrichment can still read SQL. Only detach once all
+	// reads are complete. The bulk class remains held through marshal and Write.
+	if h.scheduled {
+		slot.releaseQuery()
 	}
 	writeJSON(response, http.StatusOK, result)
 }
@@ -810,7 +846,11 @@ func (h *handler) decodeNativeBatch(response http.ResponseWriter, request *http.
 }
 
 func (h *handler) writeBackendError(rw http.ResponseWriter, err error) {
-	if errors.Is(err, errTraceWindowResourceBudget) || errors.Is(err, errTraceWindowPayloadBudget) || errors.Is(err, errTracePageBudget) {
+	if errors.Is(err, errBodyReadBusy) {
+		writeTraceCapacityError(rw, http.StatusTooManyRequests, "Large Span read capacity is busy; retry shortly")
+	} else if errors.Is(err, errSpanBodyLimit) {
+		writeTraceCapacityError(rw, http.StatusRequestEntityTooLarge, err.Error())
+	} else if errors.Is(err, errTraceWindowResourceBudget) || errors.Is(err, errTraceWindowPayloadBudget) || errors.Is(err, errTracePageBudget) {
 		writeTraceCapacityError(rw, http.StatusRequestEntityTooLarge, err.Error())
 	} else if errors.Is(err, errNotFound) {
 		render.Error(rw, errors.NewNotFoundf(errors.CodeNotFound, "resource not found"))

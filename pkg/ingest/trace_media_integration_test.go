@@ -31,9 +31,14 @@ func TestOceanBaseTraceMediaTransactionAndBoundary(t *testing.T) {
 	defer db.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
+	var packetBytes int64
+	if err := db.QueryRowContext(ctx, "SELECT @@max_allowed_packet").Scan(&packetBytes); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("max_allowed_packet=%d bytes", packetBytes)
 	prefix := fmt.Sprintf("media_%x", time.Now().UnixNano())
 	defer func() {
-		for _, suffix := range []string{"trace_media", "trace_media_original", "trace_media_quota", "traces", "logs", "metric_samples", agentDeletionTable, writerDeletionTable, commandDeletionTable, markerDeletionTable, ownershipDeletionTable, evidenceDeletionTable} {
+		for _, suffix := range []string{"trace_media", "trace_media_original", "trace_media_quota", "traces", "logs", "metric_samples", agentDeletionTable, writerDeletionTable, commandDeletionTable, markerDeletionTable, ownershipDeletionTable, evidenceDeletionTable, evidenceMediaDeletionTable} {
 			if _, err := db.Exec("DROP TABLE IF EXISTS " + tableName(prefix, suffix)); err != nil {
 				t.Error(err)
 			}
@@ -46,7 +51,13 @@ func TestOceanBaseTraceMediaTransactionAndBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	scope := mediaScope{"org", "trusted-space", "agent", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb", "output"}
-	content := append([]byte("%PDF-"), bytes.Repeat([]byte{' '}, (16<<20)-5)...)
+	content := make([]byte, 16<<20)
+	copy(content, "%PDF-")
+	// Exercise binary preservation across chunk boundaries, including invalid
+	// UTF-8, embedded NUL and bytes that need escaping in SQL text.
+	for offset := mediaWriteChunk; offset < len(content); offset += mediaWriteChunk {
+		copy(content[offset-2:], []byte{0xff, 0x00, 0x80, 0x27, 0x5c, byte(offset >> 20)})
+	}
 	raw := ` {"n":9007199254740993,"content":[{"type":"file","mime_type":"application/pdf","data":"` + base64.StdEncoding.EncodeToString(content) + `"}]} `
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -91,8 +102,12 @@ func TestOceanBaseTraceMediaTransactionAndBoundary(t *testing.T) {
 	if err := db.QueryRow("SELECT original FROM " + tableName(prefix, "trace_media_original")).Scan(&stored); err != nil || string(stored) != raw {
 		t.Fatal("original whitespace/number changed", err)
 	}
+	t.Logf("exact readback after rollback and retry: content=%d original=%d projected=%d bytes", len(content), len(raw), len(projected))
 	if err := db.QueryRow("SELECT COUNT(*) FROM " + tableName(prefix, "trace_media")).Scan(&count); err != nil || count != 1 {
 		t.Fatal("retry duplicated attachment", err)
+	}
+	if err := db.QueryRow("SELECT COUNT(*) FROM " + tableName(prefix, "trace_media_original")).Scan(&count); err != nil || count != 1 {
+		t.Fatal("retry duplicated original", err)
 	}
 	// The row preparation replaces both normalized attributes and their payload
 	// copy and strips a malicious restoration marker.

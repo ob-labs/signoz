@@ -117,9 +117,13 @@ func traceProjectionSummaryDefinition(ctx context.Context, db statisticsSchemaRe
 	if err != nil {
 		return false, false, err
 	}
+	return projectionDefinitionMatches(kind, extra, expression, column), true, nil
+}
+
+func projectionDefinitionMatches(kind, extra string, expression sql.NullString, column [3]string) bool {
 	exact := expression.Valid && (SessionTokenGeneratedExpressionMatches(expression.String, column[2]) || SessionTokenGeneratedExpressionMatches(expression.String, strings.ReplaceAll(column[2], `"`, `\"`)))
 	kindOK := strings.EqualFold(kind, column[1]) || (column[1] == "BIGINT" && strings.EqualFold(kind, "bigint(20)"))
-	return kindOK && strings.ToUpper(strings.Join(strings.Fields(extra), " ")) == "STORED GENERATED" && exact, true, nil
+	return kindOK && strings.ToUpper(strings.Join(strings.Fields(extra), " ")) == "STORED GENERATED" && exact
 }
 
 // Query handlers inspect capability inside their snapshot and never run DDL.
@@ -174,12 +178,7 @@ func TraceProjectionRowKeysReady(ctx context.Context, db statisticsSchemaReader,
 // Metrics recovery needs both complete observations and a presence proof: the
 // existing metadata object intentionally supplies null for absent fields.
 func TraceProjectionMetricsWindowColumnsReady(ctx context.Context, db statisticsSchemaReader, prefix string) (bool, error) {
-	for _, column := range [][3]string{
-		{TraceProjectionMetadataColumn, "LONGTEXT", TraceProjectionMetadataExpression},
-		{TraceProjectionMetricsColumn, "LONGTEXT", TraceProjectionMetricsExpression},
-		{TraceProjectionRowKeysColumn, "LONGTEXT", TraceProjectionRowKeysExpression},
-		{TraceProjectionOperationPreviewsColumn, "LONGTEXT", TraceProjectionOperationPreviewsExpression},
-	} {
+	for _, column := range metricsWindowDefinitions() {
 		ready, _, err := traceProjectionSummaryDefinition(ctx, db, prefix, column)
 		if err != nil || !ready {
 			return false, err
@@ -206,7 +205,11 @@ func InitializeTraceProjectionSummaries(ctx context.Context, db *sql.DB, prefix 
 		}
 		missing = missing || !ready
 	}
-	if !missing {
+	limitMissing, err := traceSummaryLimitMissing(ctx, db, prefix)
+	if err != nil {
+		return err
+	}
+	if !missing && !limitMissing {
 		return nil
 	}
 	table, err := projectionMaintenanceTable(prefix)
@@ -264,6 +267,10 @@ func InitializeTraceProjectionSummaries(ctx context.Context, db *sql.DB, prefix 
 			}
 			additions = append(additions, "ADD COLUMN "+column[0]+" "+column[1]+" GENERATED ALWAYS AS ("+column[2]+") STORED")
 		}
+		limitMissing, err := traceSummaryLimitMissing(ctx, conn, prefix)
+		if err != nil {
+			return err
+		}
 		if len(additions) > 0 {
 			// These expressions depend only on row_json. Add all missing columns
 			// together so an upgrade backfills the existing table once, after
@@ -273,6 +280,23 @@ func InitializeTraceProjectionSummaries(ctx context.Context, db *sql.DB, prefix 
 				return err
 			}
 			ddlCompleted = true
+		}
+		if limitMissing {
+			// Use the same lease as the projection columns, including when an
+			// existing table needs only the nullable source marker. An uncertain
+			// second ALTER must retain ownership even after a successful first.
+			ddlStarted, ddlCompleted = true, false
+			if _, err := conn.ExecContext(ctx, "ALTER TABLE "+tableName(prefix, "trace_sources")+" ADD COLUMN summary_limit_v1 VARCHAR(96) DEFAULT NULL"); err != nil {
+				return err
+			}
+			ddlCompleted = true
+			missing, err := traceSummaryLimitMissing(ctx, conn, prefix)
+			if err != nil {
+				return err
+			}
+			if missing {
+				return fmt.Errorf("trace source column read-back failed: %s", traceSummaryLimitColumn)
+			}
 		}
 		for _, column := range traceProjectionSummaryColumns() {
 			ready, _, err := traceProjectionSummaryDefinition(ctx, conn, prefix, column)
@@ -285,4 +309,63 @@ func InitializeTraceProjectionSummaries(ctx context.Context, db *sql.DB, prefix 
 		}
 		return nil
 	})
+}
+
+func metricsWindowDefinitions() [][3]string {
+	return [][3]string{
+		{TraceProjectionMetadataColumn, "LONGTEXT", TraceProjectionMetadataExpression},
+		{TraceProjectionMetricsColumn, "LONGTEXT", TraceProjectionMetricsExpression},
+		{TraceProjectionRowKeysColumn, "LONGTEXT", TraceProjectionRowKeysExpression},
+		{TraceProjectionOperationPreviewsColumn, "LONGTEXT", TraceProjectionOperationPreviewsExpression},
+	}
+}
+
+// TraceProjectorWindowReady checks exactly the same stored column definitions
+// as TraceProjectionMetricsWindowColumnsReady. One lookup inside this dirty
+// scan's snapshot avoids three metadata round trips per projector batch.
+// Never reuse this proof in a later transaction or across table prefixes.
+func TraceProjectorWindowReady(ctx context.Context, tx *sql.Tx, prefix string) (bool, error) {
+	return projectionDefinitionsReady(ctx, tx, prefix, metricsWindowDefinitions())
+}
+
+// TracePageSummaryColumnsReady verifies the same two stored definitions as
+// TraceProjectionSummaryColumnsReady in one lookup in the page's snapshot.
+func TracePageSummaryColumnsReady(ctx context.Context, tx *sql.Tx, prefix string) (bool, error) {
+	return projectionDefinitionsReady(ctx, tx, prefix, traceProjectionSummaryColumns()[:2])
+}
+
+func projectionDefinitionsReady(ctx context.Context, tx *sql.Tx, prefix string, required [][3]string) (bool, error) {
+	if !tablePrefixPattern.MatchString(prefix) {
+		return false, fmt.Errorf("invalid table prefix")
+	}
+	missing := make(map[string][3]string, len(required))
+	args := []any{prefix + "_trace_projections"}
+	for _, col := range required {
+		missing[col[0]] = col
+		args = append(args, col[0])
+	}
+	query := "SELECT COLUMN_NAME,COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND COLUMN_NAME IN (" + strings.TrimSuffix(strings.Repeat("?,", len(required)), ",") + ")"
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	valid := true
+	for rows.Next() {
+		var name, kind, extra string
+		var expression sql.NullString
+		if err := rows.Scan(&name, &kind, &extra, &expression); err != nil {
+			return false, err
+		}
+		key := strings.ToLower(name)
+		col, found := missing[key]
+		if !found || !projectionDefinitionMatches(kind, extra, expression, col) {
+			valid = false
+		}
+		delete(missing, key)
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	return valid && len(missing) == 0, nil
 }

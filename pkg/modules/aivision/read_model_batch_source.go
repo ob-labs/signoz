@@ -108,6 +108,11 @@ func (s *oceanBaseStore) snapshotTraceBatch(ctx context.Context, org, space stri
 			}
 			if count == 0 || count > 100000 {
 				source.reason = "source_empty_or_too_large"
+			} else if sourcePageRawBytesExceeded(bytes, maxBytes) {
+				// This snapshot already proves that a paged read would refuse
+				// the raw source. The compact reader still remeasures and
+				// fences the current revision before recording any limit.
+				source.reason = "source_trace_payload_limit"
 			} else if bytes > projectionBatchPayloadLimit || maxBytes > traceSpanSourceByteLimit {
 				source.reason = "source_snapshot_payload_limit"
 			} else {

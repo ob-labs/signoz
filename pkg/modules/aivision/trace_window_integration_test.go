@@ -135,7 +135,7 @@ func TestOceanBaseRecoveryWindowMergesAndFallsBack(t *testing.T) {
 	require.NoError(t, err)
 	batchData := batched.(map[string]any)["data"].([]any)
 	for i, id := range ids {
-		single, err := store.traceSourceSnapshot(ctx, org, "scope", id)
+		single, err := store.traceSourceSnapshot(ctx, org, "scope", id, false)
 		require.NoError(t, err)
 		receipt := single.(map[string]any)
 		receipt["trace_id"] = id
@@ -158,7 +158,7 @@ func TestOceanBaseRecoveryWindowMergesAndFallsBack(t *testing.T) {
 	require.NoError(t, ingest.ResumeProjectionMaintenance(ctx, db, prefix))
 	_, err = store.backfillTraceSources(ctx, org, "scope", 100)
 	require.NoError(t, err)
-	snapshot, err := store.traceSourceSnapshot(ctx, org, "scope", id)
+	snapshot, err := store.traceSourceSnapshot(ctx, org, "scope", id, false)
 	require.NoError(t, err)
 	fresh := snapshot.(map[string]any)
 	require.EqualValues(t, 1, fresh["source_revision"])

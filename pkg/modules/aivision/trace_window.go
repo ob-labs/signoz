@@ -158,12 +158,47 @@ func (s *oceanBaseStore) traceWindowRepresentation(ctx context.Context, org stri
 	var traceCount, spanCount, payloadBytes int64
 	// Bound the transfer before loading LONGTEXT values into either service.
 	var maximumSpanBytes int64
-	sizeSQL := "SELECT COUNT(DISTINCT BINARY trace_id),COUNT(*),COALESCE(SUM(" + nativeSpanSourceBytesSQL() + "),0),COALESCE(MAX(" + nativeSpanSourceBytesSQL() + "),0) FROM " + s.tracesTable() + " WHERE " + scope
-	if err = tx.QueryRowContext(ctx, sizeSQL, args...).Scan(&traceCount, &spanCount, &payloadBytes, &maximumSpanBytes); err != nil {
+	measure := func() error {
+		sizeSQL := "SELECT COUNT(DISTINCT BINARY trace_id),COUNT(*),COALESCE(SUM(" + nativeSpanSourceBytesSQL() + "),0),COALESCE(MAX(" + nativeSpanSourceBytesSQL() + "),0) FROM " + s.tracesTable() + " WHERE " + scope
+		if err := tx.QueryRowContext(ctx, sizeSQL, args...).Scan(&traceCount, &spanCount, &payloadBytes, &maximumSpanBytes); err != nil {
+			return err
+		}
+		if traceCount < 0 || spanCount < 0 || payloadBytes < 0 {
+			return fmt.Errorf("invalid recovery window counts")
+		}
+		return nil
+	}
+	if err := measure(); err != nil {
 		return nil, err
 	}
-	if traceCount < 0 || spanCount < 0 || payloadBytes < 0 {
-		return nil, fmt.Errorf("invalid recovery window counts")
+	// Recovery can exceed its wire or source budget before Django can
+	// discard an unrelated Agent. Only remeasure for a proven exclusion.
+	// Never narrow the global Trace/Span count guards or pricing scope.
+	// Skip regrouping if even the largest provable set of spans cannot
+	// exceed the large-trace threshold.
+	if metricsOnly && p.PricingInventory == pricingDisabled && p.AgentUUID != "" &&
+		traceCount <= traceWindowTraceLimit && spanCount <= traceWindowSpanLimit &&
+		maximumSpanBytes > traceSpanSourceByteLimit/ownerProbeSpans &&
+		(payloadBytes > traceWindowPayloadLimit || maximumSpanBytes > traceSpanSourceByteLimit) {
+		large := "SELECT trace_id,COUNT(*) AS span_count FROM " + s.tracesTable() + " WHERE " + scope +
+			" GROUP BY BINARY trace_id,trace_id HAVING COUNT(*)<=? AND SUM(" + nativeSpanSourceBytesSQL() + ")>? LIMIT ?"
+		largeArgs := append(append([]any{}, args...), ownerProbeSpans, traceSpanSourceByteLimit, ownerProbeTraces)
+		foreign, e := s.foreignWindowTraces(ctx, tx, org, p, large, largeArgs, useProjection)
+		if e != nil {
+			return nil, e
+		}
+		if len(foreign) > 0 {
+			filter := " NOT IN (" + placeholders(len(foreign)) + ")"
+			scope += " AND BINARY trace_id" + filter
+			rawScope += " AND BINARY r.trace_id" + filter
+			for _, id := range foreign {
+				args = append(args, id)
+				rawArgs = append(rawArgs, id)
+			}
+			if err := measure(); err != nil {
+				return nil, err
+			}
+		}
 	}
 	if traceCount > traceWindowTraceLimit || spanCount > traceWindowSpanLimit || payloadBytes > traceWindowSourceByteLimit || maximumSpanBytes > traceSpanSourceByteLimit {
 		return nil, fmt.Errorf("%w (50000 Traces,500000 spans,512 MiB source,16 MiB per span); narrow the time range", errTraceWindowResourceBudget)

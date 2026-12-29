@@ -6,12 +6,12 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"github.com/SigNoz/signoz/pkg/errors"
 	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/SigNoz/signoz/pkg/errors"
 )
 
 func TestPersistTraceMediaUsesCallerTransactionAndPropagatesFailure(t *testing.T) {
@@ -98,6 +98,58 @@ func TestPersistProjectedAttributeStoresMediaAndOriginal(t *testing.T) {
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestTraceMediaIncompleteOriginalNeverReturnsProjection(t *testing.T) {
+	// A tiny attachment can have a large exact original. Keep the last bytes
+	// distinct so a repeated or omitted first chunk cannot satisfy the mock.
+	raw := strings.Repeat(" ", mediaWriteChunk) + `{"type":"file","mime_type":"application/pdf","data":"JVBERi1leGFtcGxl"}`
+	scope := mediaScope{"org", "space", "agent", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb", "output"}
+	for _, failure := range []string{"append failed", "short write", "stale partial row"} {
+		t.Run(failure, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			mock.ExpectBegin()
+			tx, err := db.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			expectMediaQuota(mock)
+			mock.ExpectExec("INSERT INTO `test_trace_media`").WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectExec("INSERT INTO `test_trace_media_original`").WillReturnResult(sqlmock.NewResult(0, 1))
+			expectLength := func(n int) {
+				mock.ExpectQuery("SELECT OCTET_LENGTH.*FROM `test_trace_media_original`.*FOR UPDATE").
+					WillReturnRows(sqlmock.NewRows([]string{"size"}).AddRow(n))
+			}
+			if failure == "stale partial row" {
+				expectLength(mediaWriteChunk)
+			} else {
+				expectLength(0)
+				update := "UPDATE `test_trace_media_original` SET original=.*WHERE id="
+				mock.ExpectExec(update).WithArgs([]byte(raw[:mediaWriteChunk]), sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(0, 1))
+				tail := mock.ExpectExec(update).WithArgs([]byte(raw[mediaWriteChunk:]), sqlmock.AnyArg())
+				if failure == "append failed" {
+					tail.WillReturnError(errors.NewInternalf(errors.CodeInternal, "append failed"))
+				} else {
+					tail.WillReturnResult(sqlmock.NewResult(0, 1))
+					expectLength(len(raw) - 1)
+				}
+			}
+			mock.ExpectRollback()
+			if value, err := persistProjectedTraceAttribute(context.Background(), tx, "test", scope, "output.value", raw); err == nil || value != "" {
+				t.Fatal("incomplete original must not return an attachment reference")
+			}
+			if err := tx.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 

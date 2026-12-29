@@ -15,7 +15,7 @@ import (
 
 func (h *handler) statisticsParams(r *http.Request) (nativeListParams, string, string, error) {
 	q := r.URL.Query()
-	allowed := map[string]bool{"from": true, "to": true, "space_id": true, "user": true, "agent_product": true, "agent_uuid": true, "projection_context": true, "bucket": true, "group_by": true}
+	allowed := map[string]bool{"from": true, "to": true, "space_id": true, "user": true, "agent_product": true, "agent_uuid": true, "projection_context": true, "allow_partial": true, "bucket": true, "group_by": true}
 	for key, values := range q {
 		if !allowed[key] || len(values) != 1 {
 			return nativeListParams{}, "", "", fmt.Errorf("unsupported or repeated statistics parameter: %s", key)
@@ -33,9 +33,14 @@ func (h *handler) statisticsParams(r *http.Request) (nativeListParams, string, s
 	copyRequest.URL = &copyURL
 	q.Del("bucket")
 	q.Del("group_by")
+	partial, err := consumePartialStatistics(q)
+	if err != nil {
+		return nativeListParams{}, "", "", err
+	}
 	q.Set("raw", "false")
 	copyRequest.URL.RawQuery = q.Encode()
 	p, _, e := h.traceWindowParams(copyRequest)
+	p.AllowPartialStatistics = partial
 	return p, bucket, group, e
 }
 
@@ -107,7 +112,7 @@ func (s *oceanBaseStore) traceMetricsAggregate(ctx context.Context, org string, 
 	if e = tx.QueryRowContext(ctx, "SELECT VERSION()").Scan(&version); e != nil {
 		return nil, e
 	}
-	// Only recognized OceanBase 4.4+ and seekdb 1.4+ families can use the typed
+	// Only engines validated for both DDL and aggregate SQL can use the typed
 	// schema. A retained schema on an older engine cannot bypass this guard.
 	if !ingest.TraceStatisticsVersionSupported(version) {
 		return readModelUnsupported("statistics_engine_unavailable"), nil
@@ -119,38 +124,12 @@ func (s *oceanBaseStore) traceMetricsAggregate(ctx context.Context, org string, 
 	if !ready {
 		return readModelUnsupported("statistics_schema_unavailable"), nil
 	}
-	gate, gateArgs, e := s.statisticsGateSummarySQL(org, p)
+	summary, coverage, reason, e := s.statisticsWindowSummary(ctx, tx, org, p, generation)
 	if e != nil {
 		return nil, e
 	}
-	gateRows, e := scanReadModelRows(ctx, tx, gate, gateArgs...)
-	if e != nil {
-		return nil, e
-	}
-	if len(gateRows) != 1 {
-		return nil, fmt.Errorf("incomplete statistics gate/summary")
-	}
-	summary := gateRows[0]
-	if e = normalizeStatisticsRow(summary); e != nil {
-		return nil, e
-	}
-	traceCount, e := asInt64(summary["candidateTraceCount"])
-	if e != nil {
-		return nil, e
-	}
-	spanCount, e := asInt64(summary["candidateSpanCount"])
-	if e != nil {
-		return nil, e
-	}
-	incomplete, e := asInt64(summary["incompleteCount"])
-	if e != nil {
-		return nil, e
-	}
-	if traceCount > traceWindowTraceLimit || spanCount > traceWindowSpanLimit {
-		return readModelUnsupported("statistics_window_bounds"), nil
-	}
-	if incomplete != 0 {
-		return readModelUnsupported("statistics_window_incomplete"), nil
+	if reason != "" {
+		return readModelUnsupported(reason), nil
 	}
 	for _, key := range []string{"candidateTraceCount", "candidateSpanCount", "incompleteCount"} {
 		delete(summary, key)
@@ -181,6 +160,7 @@ func (s *oceanBaseStore) traceMetricsAggregate(ctx context.Context, org string, 
 	width := map[string]int64{"minute": 60000000000, "hour": 3600000000000, "day": 86400000000000}[bucket]
 	result := map[string]any{"supported": true, "complete": true, "contract": traceStatisticsAggregateContract, "summary": summary, "latencies": latencies,
 		"meta": map[string]any{"complete": true, "representation": "statistics-v1", "space_id": p.SpaceID, "user": p.User, "agent_product": p.AgentProduct, "agent_uuid": p.AgentUUID, "projection_context": p.ProjectionContext, "from": p.From, "to": p.To, "bucket": bucket, "group_by": group, "maintenance_generation": generation}}
+	coverage.apply(result)
 	partitions := newStatisticsPartitions()
 	partitionsSQL := statisticsPartitionsSQL(calls, group, width)
 	if strings.Contains(strings.ToLower(version), "seekdb") {

@@ -107,7 +107,7 @@ func (provider *provider) addAIVisionRoutes(router *mux.Router) error {
 			return err
 		}
 	}
-	for _, action := range []string{"publish", "batch-publish", "backfill", "maintenance/resume", "list-work", "list-publish"} {
+	for _, action := range []string{"publish", "batch-publish", "backfill", "maintenance/resume", "list-work", "list-publish", "snapshot"} {
 		method := http.MethodPost
 		if action == "list-work" {
 			method = http.MethodGet

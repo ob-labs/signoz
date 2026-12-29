@@ -15,7 +15,7 @@ const traceOperationPageContract = "native-trace-operation-page-v1"
 
 func (h *handler) operationPageParams(r *http.Request) (nativeListParams, int, error) {
 	q := r.URL.Query()
-	allowed := map[string]bool{"from": true, "to": true, "space_id": true, "user": true, "agent_product": true, "agent_uuid": true, "projection_context": true, "limit": true, "include_facts": true}
+	allowed := map[string]bool{"from": true, "to": true, "space_id": true, "user": true, "agent_product": true, "agent_uuid": true, "projection_context": true, "allow_partial": true, "limit": true, "include_facts": true}
 	for key, values := range q {
 		if !allowed[key] || len(values) != 1 {
 			return nativeListParams{}, 0, fmt.Errorf("unsupported or repeated operation parameter: %s", key)
@@ -41,10 +41,15 @@ func (h *handler) operationPageParams(r *http.Request) (nativeListParams, int, e
 	copied.URL = &url
 	q.Del("limit")
 	q.Del("include_facts")
+	partial, err := consumePartialStatistics(q)
+	if err != nil {
+		return nativeListParams{}, 0, err
+	}
 	q.Set("raw", "false")
 	copied.URL.RawQuery = q.Encode()
 	p, _, e := h.traceWindowParams(copied)
 	p.OperationFacts = facts
+	p.AllowPartialStatistics = partial
 	return p, limit, e
 }
 
@@ -85,38 +90,13 @@ func (s *oceanBaseStore) traceOperationPage(ctx context.Context, org string, p n
 	if !ready {
 		return readModelUnsupported("statistics_schema_unavailable"), nil
 	}
-	gate, gateArgs, e := s.statisticsGateSummarySQL(org, p)
+	p.AllowPartialStatistics = p.AllowPartialStatistics && p.OperationFacts
+	summary, coverage, reason, e := s.statisticsWindowSummary(ctx, tx, org, p, generation)
 	if e != nil {
 		return nil, e
 	}
-	summaries, e := scanReadModelRows(ctx, tx, gate, gateArgs...)
-	if e != nil {
-		return nil, e
-	}
-	if len(summaries) != 1 {
-		return nil, fmt.Errorf("incomplete operation candidate gate")
-	}
-	summary := summaries[0]
-	if e = normalizeStatisticsRow(summary); e != nil {
-		return nil, e
-	}
-	traces, e := asInt64(summary["candidateTraceCount"])
-	if e != nil {
-		return nil, e
-	}
-	spans, e := asInt64(summary["candidateSpanCount"])
-	if e != nil {
-		return nil, e
-	}
-	incomplete, e := asInt64(summary["incompleteCount"])
-	if e != nil {
-		return nil, e
-	}
-	if traces > traceWindowTraceLimit || spans > traceWindowSpanLimit {
-		return readModelUnsupported("statistics_window_bounds"), nil
-	}
-	if incomplete != 0 {
-		return readModelUnsupported("statistics_window_incomplete"), nil
+	if reason != "" {
+		return readModelUnsupported(reason), nil
 	}
 	selected, e := asInt64(summary["traceCount"])
 	if e != nil {
@@ -214,5 +194,7 @@ func (s *oceanBaseStore) traceOperationPage(ctx context.Context, org string, p n
 	if e = tx.Commit(); e != nil {
 		return nil, e
 	}
-	return map[string]any{"supported": true, "complete": true, "contract": traceOperationPageContract, "has_more": more, "data": data, "meta": map[string]any{"complete": true, "representation": "operations-v1", "space_id": p.SpaceID, "user": p.User, "agent_product": p.AgentProduct, "agent_uuid": p.AgentUUID, "projection_context": p.ProjectionContext, "from": p.From, "to": p.To, "limit": limit, "maintenance_generation": generation}}, nil
+	result := map[string]any{"supported": true, "complete": true, "contract": traceOperationPageContract, "has_more": more, "data": data, "meta": map[string]any{"complete": true, "representation": "operations-v1", "space_id": p.SpaceID, "user": p.User, "agent_product": p.AgentProduct, "agent_uuid": p.AgentUUID, "projection_context": p.ProjectionContext, "from": p.From, "to": p.To, "limit": limit, "maintenance_generation": generation}}
+	coverage.apply(result)
+	return result, nil
 }

@@ -26,6 +26,12 @@ import (
 
 func newPreparedTraceListDB(t *testing.T) (*sql.DB, string, string) {
 	t.Helper()
+	db, prefix, org, _ := newPreparedTraceListRouter(t)
+	return db, prefix, org
+}
+
+func newPreparedTraceListRouter(t *testing.T) (*sql.DB, string, string, *mux.Router) {
+	t.Helper()
 	dsn := os.Getenv("SIGNOZ_TEST_OCEANBASE_DSN")
 	if dsn == "" {
 		t.Skip("set an isolated SQL DSN for paired summary pagination")
@@ -35,14 +41,26 @@ func newPreparedTraceListDB(t *testing.T) (*sql.DB, string, string) {
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	prefix := "list_summary_" + strings.ReplaceAll(valuer.GenerateUUID().StringValue(), "-", "")[:12]
 	org := valuer.GenerateUUID().StringValue()
-	require.NoError(t, ingest.AddToRouter(mux.NewRouter(), ingest.Config{DSN: dsn, TablePrefix: prefix, OrgID: org, InternalKey: "isolated-test"}, slog.New(slog.DiscardHandler)))
+	// Register cleanup before initialization, including partial DDL failures.
+	var existing int
+	require.NoError(t, db.QueryRow("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND LEFT(TABLE_NAME,?)=?", len(prefix)+1, prefix+"_").Scan(&existing))
+	require.Zero(t, existing, "fixture prefix is already in use")
 	t.Cleanup(func() {
-		for _, suffix := range []string{"trace_list_rows", "trace_list_jobs", "traces", "logs", "metric_samples", "trace_sources", "trace_projections", "trace_projection_coverage", "projection_maintenance"} {
+		for _, suffix := range []string{
+			"trace_list_rows", "trace_list_jobs", "traces", "logs", "metric_samples", "trace_sources", "trace_projections", "trace_projection_coverage", "projection_maintenance",
+			"trace_delete_agents", "trace_delete_commands", "trace_delete_evidence", "trace_delete_evidence_media",
+			"trace_delete_markers", "trace_delete_ownership", "trace_delete_writers",
+			"trace_media", "trace_media_original", "trace_media_quota", "trace_ingest_w1", "span_ingest_w1",
+		} {
 			_, e := db.Exec("DROP TABLE IF EXISTS `" + prefix + "_" + suffix + "`")
-			require.NoError(t, e)
+			if e != nil {
+				t.Errorf("drop fixture %s: %v", suffix, e)
+			}
 		}
 	})
-	return db, prefix, org
+	router := mux.NewRouter()
+	require.NoError(t, ingest.AddToRouter(router, ingest.Config{DSN: dsn, TablePrefix: prefix, OrgID: org, InternalKey: "isolated-test"}, slog.New(slog.DiscardHandler)))
+	return db, prefix, org, router
 }
 
 // Only one worker is running. After A starts, only B requests preparation.
@@ -127,7 +145,7 @@ func TestOceanBasePreparedTraceListWorkerRecovery(t *testing.T) {
 			_, err = db.Exec("UPDATE "+s.readModelTable("trace_sources")+" SET source_revision=4,max_timestamp=? WHERE org_id=? AND space_id=? AND trace_id=?", late.start, org, p.SpaceID, first.traceID)
 			require.NoError(t, err)
 			if scenario == "snapshot" {
-				snapshot, err := s.traceSourceSnapshot(ctx, org, p.SpaceID, first.traceID)
+				snapshot, err := s.traceSourceSnapshot(ctx, org, p.SpaceID, first.traceID, false)
 				require.NoError(t, err)
 				require.Equal(t, int64(4), snapshot.(map[string]any)["source_revision"])
 				// No publication or client retry for A.

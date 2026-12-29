@@ -40,6 +40,9 @@ func TestTraceWindowResourceBoundsReturn413(t *testing.T) {
 				mock.ExpectBegin()
 				mock.ExpectQuery("SELECT COUNT\\(DISTINCT BINARY trace_id\\)").WillReturnRows(
 					sqlmock.NewRows([]string{"traces", "spans", "bytes", "max_bytes"}).AddRow(tc.traces, tc.spans, tc.bytes, tc.maxBytes))
+				if metrics && (tc.bytes > traceWindowPayloadLimit || tc.maxBytes > traceSpanSourceByteLimit) {
+					mock.ExpectQuery("SELECT i.trace_id,i.span_count.*HAVING").WillReturnRows(ownerProbeRows())
+				}
 				mock.ExpectRollback()
 				result, err := store.traceWindowRepresentation(context.Background(), "org", windowTestParams(), true, traceWindowPayloadLimit, metrics)
 				require.Error(t, err)

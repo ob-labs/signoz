@@ -5,9 +5,11 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
-	"github.com/SigNoz/signoz/pkg/errors"
+	"fmt"
 	"regexp"
 	"time"
+
+	"github.com/SigNoz/signoz/pkg/errors"
 )
 
 // mediaScope comes from the authenticated OTLP resource and span, not from a
@@ -22,6 +24,55 @@ var mediaSpanID = regexp.MustCompile(`^[0-9a-f]{16}$`)
 // Only admission overflow may degrade inline media to a budget descriptor.
 // Keep the invalid-input type for explicit upload callers.
 var errTraceMediaSpaceQuota = errors.NewInvalidInputf(errors.CodeInvalidInput, "trace media space quota exceeded")
+
+// Leave 1 MiB for SQL, metadata and framing in a 16 MiB packet, even if
+// escaping doubles the binary parameter. This also limits a 16 MiB file
+// and its ordinary Base64 original to three appends each.
+const mediaWriteChunk = (15 << 20) / 2
+
+// Use the ordinary upsert for small values. For a large value, reserve an
+// empty LOB in the same transaction. The upsert locks the content-addressed
+// row but never overwrites an existing LOB, so retries need no data transfer.
+// Callers must roll back on error, including an incomplete append.
+func storeMediaLOB(ctx context.Context, tx *sql.Tx, table, column, insert, id string, data []byte, metadata ...any) error {
+	initial := data
+	if len(data) > mediaWriteChunk {
+		initial = []byte{}
+	}
+	args := append([]any{id}, metadata...)
+	args = append(args, initial)
+	if _, err := tx.ExecContext(ctx, insert, args...); err != nil {
+		return err
+	}
+	if len(data) <= mediaWriteChunk {
+		return nil
+	}
+	sizeSQL := "SELECT OCTET_LENGTH(" + column + ") FROM " + table + " WHERE id=? FOR UPDATE"
+	var size int
+	if err := tx.QueryRowContext(ctx, sizeSQL, id).Scan(&size); err != nil {
+		return err
+	}
+	if size == len(data) {
+		return nil
+	}
+	if size != 0 {
+		return fmt.Errorf("unexpected trace media length: stored %d bytes, expected %d", size, len(data))
+	}
+	update := "UPDATE " + table + " SET " + column + "=CONCAT(" + column + ", CAST(? AS BINARY)) WHERE id=?"
+	for offset := 0; offset < len(data); offset += mediaWriteChunk {
+		chunk := data[offset:min(offset+mediaWriteChunk, len(data))]
+		if _, err := tx.ExecContext(ctx, update, chunk, id); err != nil {
+			return err
+		}
+	}
+	if err := tx.QueryRowContext(ctx, sizeSQL, id).Scan(&size); err != nil {
+		return err
+	}
+	if size != len(data) {
+		return fmt.Errorf("incomplete trace media write: stored %d bytes, expected %d", size, len(data))
+	}
+	return nil
+}
 
 // persistTraceMedia writes a content-addressed attachment in the caller's
 // transaction. A reference is returned only after the database accepts it.
@@ -56,7 +107,7 @@ func persistTraceMedia(ctx context.Context, tx *sql.Tx, prefix string, scope med
 		}
 	}
 	query := "INSERT INTO " + tableName(prefix, "trace_media") + " (id,org_id,space_id,agent_id,trace_id,span_id,direction,mime_type,sha256,content) VALUES (?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE created_at=CURRENT_TIMESTAMP(6)"
-	if _, err := tx.ExecContext(ctx, query, id, scope.org, scope.space, scope.agent, scope.trace, scope.span, scope.direction, media.MIME, media.SHA256, media.Data); err != nil {
+	if err := storeMediaLOB(ctx, tx, tableName(prefix, "trace_media"), "content", query, id, media.Data, scope.org, scope.space, scope.agent, scope.trace, scope.span, scope.direction, media.MIME, media.SHA256); err != nil {
 		return "", errors.WrapInternalf(err, errors.CodeInternal, "store trace media")
 	}
 	return id, nil
@@ -72,7 +123,7 @@ func persistTraceMediaOriginal(ctx context.Context, tx *sql.Tx, prefix string, s
 	projectionDigest := hex.EncodeToString(hash[:])
 	id := traceMediaOriginalID(scope, attribute, projected, original)
 	query := "INSERT INTO " + tableName(prefix, "trace_media_original") + " (id,org_id,space_id,agent_id,trace_id,span_id,attribute_key,projected_sha256,original) VALUES (?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE id=VALUES(id)"
-	if _, err := tx.ExecContext(ctx, query, id, scope.org, scope.space, scope.agent, scope.trace, scope.span, attribute, projectionDigest, []byte(original)); err != nil {
+	if err := storeMediaLOB(ctx, tx, tableName(prefix, "trace_media_original"), "original", query, id, []byte(original), scope.org, scope.space, scope.agent, scope.trace, scope.span, attribute, projectionDigest); err != nil {
 		return errors.WrapInternalf(err, errors.CodeInternal, "store trace media original")
 	}
 	return nil
@@ -118,11 +169,11 @@ func StoreTraceMedia(ctx context.Context, db *sql.DB, prefix, org, space, agent,
 		return nil, errTraceDeletionInvalid
 	}
 	deletion := newTraceDeletionStore(db, prefix, "")
-	gate, err := deletion.lockGate(ctx, tx, deletionScope)
+	gate, err := deletion.traceFence(ctx, tx, deletionScope, true)
 	if err != nil {
 		return nil, err
 	}
-	if gate != "" {
+	if gate.blocks(trace) {
 		return nil, errTraceDeletionBusy
 	}
 	key := traceSourceKey{org, space, trace}

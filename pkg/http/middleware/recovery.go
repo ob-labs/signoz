@@ -10,6 +10,7 @@ import (
 
 	"github.com/SigNoz/signoz/pkg/errors"
 	"github.com/SigNoz/signoz/pkg/http/render"
+	"github.com/gorilla/mux"
 	semconv "go.opentelemetry.io/otel/semconv/v1.26.0"
 )
 
@@ -27,11 +28,22 @@ func NewRecovery(logger *slog.Logger) *Recovery {
 	}
 }
 
+// Only a registered handler can opt out of pre-reading and logging its body.
+// In particular, bounded telemetry routes authenticate before consuming bytes.
+func handlerOwnsRequestBody(req *http.Request) bool {
+	route := mux.CurrentRoute(req)
+	if route == nil {
+		return false
+	}
+	owner, ok := route.GetHandler().(interface{ RequestBodyOwnedByHandler() bool })
+	return ok && owner.RequestBodyOwnedByHandler()
+}
+
 func (middleware *Recovery) Wrap(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
 		// Capture the request body before the handler consumes it.
 		var requestBody []byte
-		if req.Body != nil {
+		if req.Body != nil && !handlerOwnsRequestBody(req) {
 			if body, err := io.ReadAll(req.Body); err == nil {
 				requestBody = body
 			}

@@ -3,9 +3,13 @@ package aivision
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"strconv"
+	"strings"
 
 	"github.com/SigNoz/signoz/pkg/ingest"
 )
@@ -46,8 +50,14 @@ func (s *oceanBaseStore) publishTraceBatch(ctx context.Context, org string, item
 	// Earlier chunks may remain committed if a later chunk fails. Each chunk
 	// reacquires the fence and retains every per-Trace revision/scope CAS.
 	data := make([]any, 0, len(items))
-	for offset := 0; offset < len(items); offset += projectionPublishChunkLimit {
-		end := offset + projectionPublishChunkLimit
+	// On a high-latency connection, bound the time under the global fence.
+	// The configured size may only reduce the existing per-commit maximum.
+	chunk := projectionPublishChunkLimit
+	if size, err := strconv.Atoi(os.Getenv("SIGNOZ_AIVISION_PUBLISH_CHUNK_SIZE")); err == nil && size > 0 && size < chunk {
+		chunk = size
+	}
+	for offset := 0; offset < len(items); offset += chunk {
+		end := offset + chunk
 		if end > len(items) {
 			end = len(items)
 		}
@@ -70,10 +80,12 @@ func (s *oceanBaseStore) publishTraceChunk(ctx context.Context, org string, item
 		return nil, err
 	}
 	defer tx.Rollback()
-	enabled, generation, err := ingest.LockProjectionMaintenance(ctx, tx, s.cfg.TablePrefix)
+	fence, err := ingest.BeginProjectionWrite(ctx, tx, s.cfg.TablePrefix)
 	if err != nil {
 		return nil, err
 	}
+	enabled, generation := fence.State()
+	writer := projectionWriter{tx: tx}
 	if enabled && s.traceDeletionEnabled {
 		targets := make([]ingest.TraceProjectionTarget, 0, len(items))
 		for _, p := range items {
@@ -83,7 +95,8 @@ func (s *oceanBaseStore) publishTraceChunk(ctx context.Context, org string, item
 				})
 			}
 		}
-		if err := ingest.LockTraceProjectionBatch(ctx, tx, s.cfg.TablePrefix, org, targets); err != nil {
+		writer.deletionLocks, err = fence.LockTargets(ctx, org, targets)
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -93,7 +106,7 @@ func (s *oceanBaseStore) publishTraceChunk(ctx context.Context, org string, item
 	if enabled {
 		for _, item := range items {
 			if bytes.Contains(item.Row, []byte(`"_statistics"`)) {
-				ready, e := ingest.TraceStatisticsSchemaReady(ctx, tx, s.cfg.TablePrefix)
+				ready, e := s.projectorStatisticsReady(ctx, tx)
 				if e != nil {
 					return nil, e
 				}
@@ -102,11 +115,14 @@ func (s *oceanBaseStore) publishTraceChunk(ctx context.Context, org string, item
 			}
 		}
 	}
+	if s.scheduledSQL && len(items) > 1 {
+		writer.stmts = make(map[string]*sql.Stmt)
+	}
 	data := make([]any, 0, len(items))
 	for _, p := range items {
 		receipt := readModelUnsupported("projection_maintenance_unavailable")
 		if enabled {
-			receipt, err = s.publishTraceProjectionInTx(ctx, tx, org, p, generation, statisticsCapability...)
+			receipt, err = s.publishTraceProjectionInTx(ctx, &writer, org, p, generation, statisticsCapability...)
 			if err != nil {
 				return nil, err
 			}
@@ -115,32 +131,94 @@ func (s *oceanBaseStore) publishTraceChunk(ctx context.Context, org string, item
 		data = append(data, receipt)
 	}
 	if enabled {
-		if err := tx.Commit(); err != nil {
+		if err := writer.clearPublished(ctx, s.readModelTable("trace_sources"), org); err != nil {
+			return nil, err
+		}
+		if err := fence.Commit(ctx); err != nil {
 			return nil, err
 		}
 	}
 	return data, nil
 }
 
-func (h *handler) projectionBatchAction(r *http.Request, ctx context.Context, org, action string) (any, error) {
-	if action == "batch-snapshot" {
-		q := r.URL.Query()
-		for key, values := range q {
-			if (key != "space_id" && key != "trace_ids") || len(values) != 1 {
-				return nil, fmt.Errorf("invalid batch snapshot parameter: %s", key)
-			}
+func (h *handler) projectionBatchSnapshot(r *http.Request, ctx context.Context, org string) (any, error) {
+
+	q := r.URL.Query()
+	for key, values := range q {
+		if (key != "space_id" && key != "trace_ids") || len(values) != 1 {
+			return nil, fmt.Errorf("invalid batch snapshot parameter: %s", key)
 		}
-		var ids []string
-		if err := json.Unmarshal([]byte(q.Get("trace_ids")), &ids); err != nil {
-			return nil, fmt.Errorf("trace_ids must be a JSON string array")
-		}
-		return h.backend.traceSourceBatch(ctx, org, q.Get("space_id"), ids)
 	}
-	var body struct {
-		Projections []traceProjection `json:"projections"`
+	var ids []string
+	if err := json.Unmarshal([]byte(q.Get("trace_ids")), &ids); err != nil {
+		return nil, fmt.Errorf("trace_ids must be a JSON string array")
 	}
-	if err := decodeReadModelJSON(r, &body); err != nil {
+	return h.backend.traceSourceBatch(ctx, org, q.Get("space_id"), ids)
+}
+
+// Inspect metadata in the active snapshot or publication transaction.
+// Never carry a capability across requests or maintenance generations.
+func (s *oceanBaseStore) projectorStatisticsReady(ctx context.Context, tx *sql.Tx) (bool, error) {
+	if s.scheduledSQL {
+		return ingest.TraceProjectorStatisticsReady(ctx, tx, s.cfg.TablePrefix)
+	}
+	return ingest.TraceStatisticsSchemaReady(ctx, tx, s.cfg.TablePrefix)
+}
+
+// projectionWriter lives for one fenced transaction. Only multi-item trial
+// chunks reuse statements. Tx.Commit and Tx.Rollback close every prepared
+// statement, including when publication fails partway through a chunk.
+type projectionWriter struct {
+	deletionLocks *ingest.TraceProjectionLocks
+	tx            *sql.Tx
+	stmts         map[string]*sql.Stmt
+	published     []any
+}
+
+func (w *projectionWriter) prepare(ctx context.Context, query string) (*sql.Stmt, error) {
+	if stmt := w.stmts[query]; stmt != nil {
+		return stmt, nil
+	}
+	stmt, err := w.tx.PrepareContext(ctx, query)
+	if err != nil {
 		return nil, err
 	}
-	return h.backend.publishTraceBatch(ctx, org, body.Projections)
+	w.stmts[query] = stmt
+	return stmt, nil
+}
+
+func (w *projectionWriter) exec(ctx context.Context, query string, args ...any) error {
+	if w.stmts == nil {
+		_, err := w.tx.ExecContext(ctx, query, args...)
+		return err
+	}
+	stmt, err := w.prepare(ctx, query)
+	if err != nil {
+		return err
+	}
+	_, err = stmt.ExecContext(ctx, args...)
+	return err
+}
+
+func (w *projectionWriter) source(ctx context.Context, query, org, space, id string, dest ...any) error {
+	if w.stmts == nil {
+		return w.tx.QueryRowContext(ctx, query, org, space, id).Scan(dest...)
+	}
+	stmt, err := w.prepare(ctx, query)
+	if err != nil {
+		return err
+	}
+	return stmt.QueryRowContext(ctx, org, space, id).Scan(dest...)
+}
+
+// All successful source rows are still locked FOR UPDATE. Keep each
+// revision guard in the final update and never include a declined item.
+func (w *projectionWriter) clearPublished(ctx context.Context, table, org string) error {
+	if len(w.published) == 0 {
+		return nil
+	}
+	clause := "(space_id=? AND trace_id=? AND source_revision=?)"
+	where := strings.TrimSuffix(strings.Repeat(clause+" OR ", len(w.published)/3), " OR ")
+	_, err := w.tx.ExecContext(ctx, "UPDATE "+table+" SET dirty=FALSE WHERE org_id=? AND ("+where+")", append([]any{org}, w.published...)...)
+	return err
 }
