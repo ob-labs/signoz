@@ -163,6 +163,7 @@ func (s *oceanBaseStore) publishTraceProjectionBatchInTx(ctx context.Context, tx
 		userID       string
 		agentProduct string
 		scopeValid   bool
+		dirty        bool
 	}
 
 	receipts := make([]map[string]any, len(items))
@@ -202,7 +203,7 @@ func (s *oceanBaseStore) publishTraceProjectionBatchInTx(ctx context.Context, tx
 			placeholders = append(placeholders, "(?,?)")
 			args = append(args, k.spaceID, k.traceID)
 		}
-		q := "SELECT space_id,trace_id,source_revision,user_id,agent_product,scope_valid FROM " + s.readModelTable("trace_sources") +
+		q := "SELECT space_id,trace_id,source_revision,user_id,agent_product,scope_valid,dirty FROM " + s.readModelTable("trace_sources") +
 			" WHERE org_id=? AND (space_id,trace_id) IN (" + strings.Join(placeholders, ",") + ") ORDER BY space_id,trace_id FOR UPDATE"
 		rows, err := tx.QueryContext(ctx, q, args...)
 		if err != nil {
@@ -211,7 +212,7 @@ func (s *oceanBaseStore) publishTraceProjectionBatchInTx(ctx context.Context, tx
 		for rows.Next() {
 			var sid, tid string
 			var sr sourceRow
-			if err := rows.Scan(&sid, &tid, &sr.revision, &sr.userID, &sr.agentProduct, &sr.scopeValid); err != nil {
+			if err := rows.Scan(&sid, &tid, &sr.revision, &sr.userID, &sr.agentProduct, &sr.scopeValid, &sr.dirty); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -248,6 +249,12 @@ func (s *oceanBaseStore) publishTraceProjectionBatchInTx(ctx context.Context, tx
 		}
 		if sr.revision != p.SourceRevision {
 			receipts[i] = readModelUnsupported("source_revision_changed")
+			continue
+		}
+		// A peer can publish between discovery and this locked read. Ordinary
+		// repair requests may still replace a clean projection at the same revision.
+		if p.pendingOnly && !sr.dirty {
+			receipts[i] = readModelUnsupported("source_already_projected")
 			continue
 		}
 		scenes, _ := json.Marshal(p.SceneValues)
@@ -298,7 +305,7 @@ func (s *oceanBaseStore) publishTraceProjectionBatchInTx(ctx context.Context, tx
 	return data, nil
 }
 
-func (h *handler) projectionBatchAction(r *http.Request, ctx context.Context, org, action string) (any, error) {
+func (h *handler) projectionBatchAction(r *http.Request, ctx context.Context, org, action string, pendingOnly bool) (any, error) {
 	if action == "batch-snapshot" {
 		q := r.URL.Query()
 		for key, values := range q {
@@ -317,6 +324,11 @@ func (h *handler) projectionBatchAction(r *http.Request, ctx context.Context, or
 	}
 	if err := decodeReadModelJSON(r, &body); err != nil {
 		return nil, err
+	}
+	if pendingOnly {
+		for i := range body.Projections {
+			body.Projections[i].pendingOnly = true
+		}
 	}
 	return h.backend.publishTraceBatch(ctx, org, body.Projections)
 }

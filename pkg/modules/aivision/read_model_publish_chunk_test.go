@@ -44,12 +44,12 @@ func expectPublicationChunk(mock sqlmock.Sqlmock, items []traceProjection) {
 		expectPublicationSource(mock, items[0], items[0].SourceRevision)
 		expectPublicationWrite(mock, items[0], nil)
 	} else {
-		rows := sqlmock.NewRows([]string{"space_id", "trace_id", "revision", "user", "product", "valid"})
+		rows := sqlmock.NewRows([]string{"space_id", "trace_id", "revision", "user", "product", "valid", "dirty"})
 		insertArgs := make([]driver.Value, 0, len(items)*28)
 		updateArgs := make([]driver.Value, 0, 1+len(items)*3)
 		updateArgs = append(updateArgs, "org")
 		for _, p := range items {
-			rows.AddRow(p.SpaceID, p.TraceID, p.SourceRevision, "owner", "product", true)
+			rows.AddRow(p.SpaceID, p.TraceID, p.SourceRevision, "owner", "product", true, true)
 			insertArgs = append(insertArgs,
 				"org", p.SpaceID, p.TraceID, p.SourceRevision, p.SemanticsVersion, p.ProjectionContext,
 				sqlmock.AnyArg(), sqlmock.AnyArg(), p.AgentUUID, p.AgentProduct, p.UserID, p.Period,
@@ -59,7 +59,7 @@ func expectPublicationChunk(mock sqlmock.Sqlmock, items []traceProjection) {
 			)
 			updateArgs = append(updateArgs, p.SpaceID, p.TraceID, p.SourceRevision)
 		}
-		mock.ExpectQuery("SELECT space_id,trace_id,source_revision,user_id,agent_product,scope_valid").WillReturnRows(rows)
+		mock.ExpectQuery("SELECT space_id,trace_id,source_revision,user_id,agent_product,scope_valid,dirty").WillReturnRows(rows)
 		mock.ExpectExec("INSERT INTO .*trace_projections").WithArgs(insertArgs...).WillReturnResult(sqlmock.NewResult(0, int64(len(items))))
 		mock.ExpectExec("UPDATE .*trace_sources.* SET dirty=FALSE").WithArgs(updateArgs...).WillReturnResult(sqlmock.NewResult(0, int64(len(items))))
 	}
@@ -116,10 +116,10 @@ func TestPublicationBatchFailureRollsBackCurrentChunkAndKeepsEarlierCommit(t *te
 	expectPublicationChunk(mock, items[:25])
 	mock.ExpectBegin()
 	expectProjectionMaintenance(mock, true, true)
-	rows := sqlmock.NewRows([]string{"space_id", "trace_id", "revision", "user", "product", "valid"}).
-		AddRow(items[25].SpaceID, items[25].TraceID, 1, "owner", "product", true).
-		AddRow(items[26].SpaceID, items[26].TraceID, 1, "owner", "product", true)
-	mock.ExpectQuery("SELECT space_id,trace_id,source_revision,user_id,agent_product,scope_valid").WillReturnRows(rows)
+	rows := sqlmock.NewRows([]string{"space_id", "trace_id", "revision", "user", "product", "valid", "dirty"}).
+		AddRow(items[25].SpaceID, items[25].TraceID, 1, "owner", "product", true, true).
+		AddRow(items[26].SpaceID, items[26].TraceID, 1, "owner", "product", true, true)
+	mock.ExpectQuery("SELECT space_id,trace_id,source_revision,user_id,agent_product,scope_valid,dirty").WillReturnRows(rows)
 	failure := errors.New("publication row write failed")
 	mock.ExpectExec("INSERT INTO .*trace_projections").WillReturnError(failure)
 	mock.ExpectRollback()
@@ -139,11 +139,11 @@ func TestPublicationBatchKeepsMixedPerTraceCASAndScopeReceipts(t *testing.T) {
 	mock.ExpectBegin()
 	expectProjectionMaintenance(mock, true, true)
 	// Item1's old generation is rejected before source access; item2 is stale; item3 is missing; item4 has wrong owner.
-	rows := sqlmock.NewRows([]string{"space_id", "trace_id", "revision", "user", "product", "valid"}).
-		AddRow(items[0].SpaceID, items[0].TraceID, 1, "owner", "product", true).
-		AddRow(items[2].SpaceID, items[2].TraceID, 2, "owner", "product", true).
-		AddRow(items[4].SpaceID, items[4].TraceID, 1, "other-owner", "product", true)
-	mock.ExpectQuery("SELECT space_id,trace_id,source_revision,user_id,agent_product,scope_valid").WillReturnRows(rows)
+	rows := sqlmock.NewRows([]string{"space_id", "trace_id", "revision", "user", "product", "valid", "dirty"}).
+		AddRow(items[0].SpaceID, items[0].TraceID, 1, "owner", "product", true, true).
+		AddRow(items[2].SpaceID, items[2].TraceID, 2, "owner", "product", true, true).
+		AddRow(items[4].SpaceID, items[4].TraceID, 1, "other-owner", "product", true, true)
+	mock.ExpectQuery("SELECT space_id,trace_id,source_revision,user_id,agent_product,scope_valid,dirty").WillReturnRows(rows)
 	mock.ExpectExec("INSERT INTO .*trace_projections").WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec("UPDATE .*trace_sources.* SET dirty=FALSE").WithArgs("org", items[0].SpaceID, items[0].TraceID, items[0].SourceRevision).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit()
@@ -166,10 +166,10 @@ func TestPublicationBatchCommitFailureNeverReturnsTentativeSuccess(t *testing.T)
 	items := publicationItems(2)
 	mock.ExpectBegin()
 	expectProjectionMaintenance(mock, true, true)
-	rows := sqlmock.NewRows([]string{"space_id", "trace_id", "revision", "user", "product", "valid"}).
-		AddRow(items[0].SpaceID, items[0].TraceID, 1, "owner", "product", true).
-		AddRow(items[1].SpaceID, items[1].TraceID, 1, "owner", "product", true)
-	mock.ExpectQuery("SELECT space_id,trace_id,source_revision,user_id,agent_product,scope_valid").WillReturnRows(rows)
+	rows := sqlmock.NewRows([]string{"space_id", "trace_id", "revision", "user", "product", "valid", "dirty"}).
+		AddRow(items[0].SpaceID, items[0].TraceID, 1, "owner", "product", true, true).
+		AddRow(items[1].SpaceID, items[1].TraceID, 1, "owner", "product", true, true)
+	mock.ExpectQuery("SELECT space_id,trace_id,source_revision,user_id,agent_product,scope_valid,dirty").WillReturnRows(rows)
 	mock.ExpectExec("INSERT INTO .*trace_projections").WillReturnResult(sqlmock.NewResult(0, 2))
 	mock.ExpectExec("UPDATE .*trace_sources.* SET dirty=FALSE").WillReturnResult(sqlmock.NewResult(0, 2))
 	failure := errors.New("publication commit failed")

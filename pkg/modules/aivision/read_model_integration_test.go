@@ -160,7 +160,7 @@ func TestOceanBaseTraceReadModel(t *testing.T) {
 			return result.(map[string]any)
 		}
 		dirty := func() []map[string]any {
-			result, err := store.dirtyTraceSources(ctx, org, "scope", contextHash, "", 10, "", "", false, true)
+			result, err := store.dirtyTraceSources(ctx, org, "scope", contextHash, "", 10, "", "", false, dirtyPageOptions{requireTopics: true})
 			require.NoError(t, err)
 			return result.(map[string]any)["data"].([]map[string]any)
 		}
@@ -374,6 +374,24 @@ func TestOceanBaseTraceReadModel(t *testing.T) {
 		require.NoError(t, db.QueryRow("SELECT SUM(NOT dirty),SUM(source_revision=1) FROM "+store.readModelTable("trace_sources")+" WHERE org_id=? AND space_id=?", org, batchScope).Scan(&clean, &revisionOne))
 		require.Equal(t, 25, clean)
 		require.Equal(t, 26, revisionOne)
+		// Retry with a pending-only writer after a peer completed the first
+		// source. Only the still-dirty source may take the new context.
+		retry := []traceProjection{items[0], items[25]}
+		retry[1].SourceRevision = 1
+		for i := range retry {
+			retry[i].pendingOnly = true
+			retry[i].ProjectionContext = strings.Repeat("e", 64)
+		}
+		result, err := store.publishTraceBatch(ctx, org, retry)
+		require.NoError(t, err)
+		receipts := result.(map[string]any)["data"].([]any)
+		require.Equal(t, "source_already_projected", receipts[0].(map[string]any)["reason"])
+		require.Equal(t, true, receipts[1].(map[string]any)["published"])
+		for i, want := range []string{items[0].ProjectionContext, retry[1].ProjectionContext} {
+			var stored string
+			require.NoError(t, db.QueryRow("SELECT projection_context FROM "+store.readModelTable("trace_projections")+" WHERE org_id=? AND space_id=? AND trace_id=?", org, batchScope, retry[i].TraceID).Scan(&stored))
+			require.Equal(t, want, stored)
+		}
 		foreign, err := store.publishTraceBatch(ctx, "other-org", items[:1])
 		require.NoError(t, err)
 		require.Equal(t, "source_not_enrolled", foreign.(map[string]any)["data"].([]any)[0].(map[string]any)["reason"])

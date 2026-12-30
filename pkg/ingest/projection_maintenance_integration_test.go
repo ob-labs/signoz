@@ -203,3 +203,48 @@ func TestOceanBaseProjectionMaintenanceLifecycle(t *testing.T) {
 		t.Fatalf("already-OFF suspension should preserve generation: prior=%d after=%d err=%v", offWriterGeneration, repeatedOffGeneration, err)
 	}
 }
+
+func TestOceanBaseProjectionPeriodIndexUpgrade(t *testing.T) {
+	dsn := os.Getenv("SIGNOZ_TEST_OCEANBASE_DSN")
+	if dsn == "" {
+		t.Skip("set SIGNOZ_TEST_OCEANBASE_DSN for isolated real SQL validation")
+	}
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	prefix := fmt.Sprintf("period_%x", time.Now().UnixNano())
+	table := tableName(prefix, "trace_projections")
+	// Model an existing table whose first index was already installed.
+	if _, err := db.ExecContext(ctx, "CREATE TABLE "+table+` (
+		org_id VARCHAR(32), space_id VARCHAR(32), trace_id VARCHAR(32),
+		agent_uuid VARCHAR(32), period BIGINT, source_revision BIGINT, projection_context CHAR(64),
+		PRIMARY KEY (org_id,space_id,trace_id),
+		KEY idx_projection_space_period (org_id,space_id,period))`); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if _, err := db.Exec("DROP TABLE " + table); err != nil {
+			t.Error(err)
+		}
+	}()
+	if _, err := db.ExecContext(ctx, "INSERT INTO "+table+" VALUES ('org','space','trace','agent',100,7,'original')"); err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 1; attempt <= 2; attempt++ {
+		if err := EnsureProjectionPeriodIndexes(ctx, db, prefix); err != nil {
+			t.Fatal(err)
+		}
+		var columns string
+		if err := db.QueryRowContext(ctx, "SELECT GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND INDEX_NAME='idx_projection_agent_uuid_period'", prefix+"_trace_projections").Scan(&columns); err != nil || columns != "org_id,space_id,agent_uuid,period" {
+			t.Fatalf("attempt %d: agent index columns=%q err=%v", attempt, columns, err)
+		}
+		var retained int
+		if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table+" WHERE trace_id='trace' AND source_revision=7 AND projection_context='original'").Scan(&retained); err != nil || retained != 1 {
+			t.Fatalf("attempt %d: retained=%d err=%v", attempt, retained, err)
+		}
+	}
+}
