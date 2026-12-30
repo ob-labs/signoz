@@ -286,10 +286,8 @@ func (s *oceanBaseStore) publishTraceProjectionBatchInTx(ctx context.Context, tx
 		if _, err := tx.ExecContext(ctx, insertQuery, insertArgs...); err != nil {
 			return nil, err
 		}
-		for _, i := range toPublish {
-			if err := s.publishStatistics(ctx, tx, org, items[i], statisticsCapability...); err != nil {
-				return nil, err
-			}
+		if err := s.publishStatisticsBatch(ctx, tx, org, items, toPublish, statisticsCapability...); err != nil {
+			return nil, err
 		}
 		updateQuery := "UPDATE " + s.readModelTable("trace_sources") + " SET dirty=FALSE WHERE org_id=? AND (space_id,trace_id,source_revision) IN (" + strings.Join(updatePlaceholders, ",") + ")"
 		if _, err := tx.ExecContext(ctx, updateQuery, updateArgs...); err != nil {

@@ -115,3 +115,47 @@ func TestStatisticsIneligibleReceiptPersistsWithoutPoisoningBase(t *testing.T) {
 func expectPublicationStatisticsReady(mock sqlmock.Sqlmock) {
 	mock.ExpectQuery("information_schema.TABLES").WillReturnRows(sqlmock.NewRows([]string{"tables", "columns", "keys", "matches", "kind", "extra", "expr"}).AddRow(2, 31, 7, 7, "char(64)", "STORED GENERATED", "JSON_UNQUOTE(JSON_EXTRACT(row_json,'$._statistics.receipt'))"))
 }
+
+func TestStatisticsChunkRollbackExcludesStaleAndMissingFacts(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	s := &oceanBaseStore{db: db, cfg: config{TablePrefix: "test"}}
+	items := publicationItems(5)
+	rows := sqlmock.NewRows([]string{"space", "trace", "revision", "user", "product", "valid", "dirty"})
+	for i, p := range items {
+		revision := 1
+		if i == 2 {
+			revision++
+		}
+		if i != 3 {
+			f := statisticsFixture()
+			f.Row = []byte(strings.ReplaceAll(string(f.Row), f.TraceID, p.TraceID))
+			f.TraceID = p.TraceID
+			f.UserID = p.UserID
+			f.AgentProduct = p.AgentProduct
+			if i == 1 {
+				f.SpaceID = "other"
+			}
+			items[i] = f
+		}
+		items[i].pendingOnly = true
+		rows.AddRow(items[i].SpaceID, p.TraceID, revision, p.UserID, p.AgentProduct, true, i != 4)
+	}
+	mock.ExpectBegin()
+	expectProjectionMaintenance(mock, true, true)
+	expectPublicationStatisticsReady(mock)
+	mock.ExpectQuery("SELECT space_id,trace_id,source_revision").WillReturnRows(rows)
+	mock.ExpectExec("INSERT INTO .*trace_projections").WillReturnResult(sqlmock.NewResult(0, 3))
+	for _, table := range []string{"call_statistics", "trace_statistics"} {
+		mock.ExpectExec("DELETE FROM .*"+table+".*WHERE org_id=.* AND .*space_id,trace_id.* IN").WithArgs("org", "s", items[0].TraceID, "other", items[1].TraceID).WillReturnResult(sqlmock.NewResult(0, 2))
+	}
+	mock.ExpectExec("INSERT INTO .*trace_statistics.* VALUES .*\\),\\(").WillReturnResult(sqlmock.NewResult(0, 2))
+	failure := errors.New("failed calls")
+	mock.ExpectExec("INSERT INTO .*call_statistics.* VALUES .*\\),\\(").WillReturnError(failure)
+	mock.ExpectRollback()
+	got, err := s.publishTraceBatch(context.Background(), "org", items)
+	require.ErrorIs(t, err, failure)
+	require.Nil(t, got)
+	require.NoError(t, mock.ExpectationsWereMet())
+}

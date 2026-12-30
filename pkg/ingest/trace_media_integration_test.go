@@ -30,8 +30,8 @@ func TestOceanBaseTraceMediaTransactionAndBoundary(t *testing.T) {
 	}
 	defer db.Close()
 	// Bound the whole fixture, including repeated 16 MiB transfers and the
-	// 100 MiB quota race. A remote OceanBase run took nearly four minutes.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	// 100 MiB quota race. Remote OceanBase runs can exceed five minutes.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	prefix := fmt.Sprintf("media_%x", time.Now().UnixNano())
 	defer func() {

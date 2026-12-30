@@ -26,7 +26,7 @@ func traceFixtureRepeatSQL(ch byte, size int) string {
 	return "CONCAT(" + strings.Join(runs, ",") + ")"
 }
 
-func newTraceIsolationStore(t *testing.T) (*oceanBaseStore, tracePageIntegrationFixture) {
+func newTraceIsolationStore(t *testing.T, queryTimeout time.Duration) (*oceanBaseStore, tracePageIntegrationFixture) {
 	t.Helper()
 	db, prefix, org := newPreparedTraceListDB(t)
 	ctx := context.Background()
@@ -34,6 +34,9 @@ func newTraceIsolationStore(t *testing.T) (*oceanBaseStore, tracePageIntegration
 	cfg.Provider = "oceanbase"
 	cfg.OceanBase.DSN = os.Getenv("SIGNOZ_TEST_OCEANBASE_DSN")
 	cfg.OceanBase.TablePrefix = prefix
+	if queryTimeout > 0 {
+		cfg.OceanBase.QueryTimeout = queryTimeout
+	}
 	settings := instrumentationtest.New().ToProviderSettings()
 	backend, err := oceanbasetelemetrystore.New(ctx, settings, cfg)
 	require.NoError(t, err)
@@ -45,7 +48,7 @@ func newTraceIsolationStore(t *testing.T) (*oceanBaseStore, tracePageIntegration
 
 func TestOceanBaseTraceOutlineIsolatesOversizedSpan(t *testing.T) {
 	ctx := context.Background()
-	store, f := newTraceIsolationStore(t)
+	store, f := newTraceIsolationStore(t, 0)
 	db, org := f.db, f.org
 	root, child := f.pair("scope", 1)
 	child.attributes["gen_ai.input.messages"] = "small"
@@ -115,7 +118,8 @@ func TestOceanBaseTraceOutlineIsolatesOversizedSpan(t *testing.T) {
 // Exercise the actual stored byte count, including the per-Span overhead.
 func TestOceanBaseTraceOutlineByteBoundary(t *testing.T) {
 	ctx := context.Background()
-	store, f := newTraceIsolationStore(t)
+	// A remote 32 MiB read can take over a minute. This checks byte limits, not latency.
+	store, f := newTraceIsolationStore(t, 180*time.Second)
 	db, org := f.db, f.org
 	root, child := f.pair("scope", 1)
 	_, last := f.pair("scope", 2)
