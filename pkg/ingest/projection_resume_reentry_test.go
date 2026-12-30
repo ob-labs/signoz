@@ -17,6 +17,10 @@ func expectResumeSchemaRepair(mock sqlmock.Sqlmock) {
 	for _, suffix := range []string{"trace_sources", "trace_projections", "trace_projection_coverage"} {
 		mock.ExpectExec("CREATE TABLE IF NOT EXISTS `test_" + suffix + "`").WillReturnResult(sqlmock.NewResult(0, 0))
 	}
+	expectPeriodIndex(mock, "idx_projection_space_period", nil)
+	mock.ExpectExec("CREATE INDEX idx_projection_space_period ON `test_trace_projections`").WillReturnResult(sqlmock.NewResult(0, 0))
+	expectPeriodIndex(mock, "idx_projection_agent_uuid_period", nil)
+	mock.ExpectExec("CREATE INDEX idx_projection_agent_uuid_period ON `test_trace_projections`").WillReturnResult(sqlmock.NewResult(0, 0))
 	for _, column := range projectionTokenColumns() {
 		mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WithArgs("test_trace_projections", column.name).WillReturnRows(sqlmock.NewRows([]string{"COLUMN_TYPE", "EXTRA", "GENERATION_EXPRESSION"}).AddRow(column.kind, "STORED GENERATED", column.expression))
 	}

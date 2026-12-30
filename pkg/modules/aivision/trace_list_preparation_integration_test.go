@@ -282,7 +282,7 @@ func TestOceanBasePreparedTraceListIsolation(t *testing.T) {
 		}
 	}
 	insertPreparedListFixture(t, fixture, spans)
-	_, err := db.Exec("UPDATE "+fixture.table+" SET attributes=JSON_OBJECT('gen_ai.input.messages',REPEAT('x',?)) WHERE trace_id=?", 26<<20, spans[0].traceID)
+	_, err := db.Exec("UPDATE "+fixture.table+" SET attributes=JSON_OBJECT('gen_ai.input.messages',"+traceFixtureRepeatSQL('x', 26<<20)+") WHERE trace_id=?", spans[0].traceID)
 	require.NoError(t, err)
 	_, err = s.backfillTraceSources(ctx, org, "scope", 100)
 	require.NoError(t, err)

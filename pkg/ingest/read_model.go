@@ -45,7 +45,7 @@ type projectionSchemaExecutor interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }
 
-func ensureTraceReadModelSchema(ctx context.Context, db projectionSchemaExecutor, prefix string) error {
+func ensureTraceReadModelSchema(ctx context.Context, db projectionSchemaConnection, prefix string) error {
 	if !tablePrefixPattern.MatchString(prefix) {
 		return fmt.Errorf("invalid table prefix")
 	}
@@ -84,7 +84,7 @@ func ensureTraceReadModelSchema(ctx context.Context, db projectionSchemaExecutor
 			return fmt.Errorf("ensure trace read model: %w", err)
 		}
 	}
-	return nil
+	return ensureProjectionPeriodIndexes(ctx, db, prefix)
 }
 
 func (ep *endpoint) dirtyTraceSources(ctx context.Context, tx *sql.Tx, rows [][]any) error {

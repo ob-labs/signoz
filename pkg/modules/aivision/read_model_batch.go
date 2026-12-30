@@ -3,11 +3,14 @@ package aivision
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/SigNoz/signoz/pkg/ingest"
 )
@@ -121,22 +124,176 @@ func (s *oceanBaseStore) publishTraceChunk(ctx context.Context, org string, item
 			}
 		}
 	}
-	data := make([]any, 0, len(items))
-	for _, p := range items {
-		receipt := readModelUnsupported("projection_maintenance_unavailable")
-		if enabled {
-			receipt, err = s.publishTraceProjectionInTx(ctx, tx, org, p, generation, statisticsCapability...)
+	var data []any
+	if !enabled {
+		data = make([]any, 0, len(items))
+		for _, p := range items {
+			receipt := readModelUnsupported("projection_maintenance_unavailable")
+			receipt["trace_id"] = p.TraceID
+			data = append(data, receipt)
+		}
+	} else if len(items) == 1 || s.traceDeletionEnabled {
+		data = make([]any, 0, len(items))
+		for _, p := range items {
+			receipt, err := s.publishTraceProjectionInTx(ctx, tx, org, p, generation, statisticsCapability...)
 			if err != nil {
 				return nil, err
 			}
+			receipt["trace_id"] = p.TraceID
+			data = append(data, receipt)
 		}
-		receipt["trace_id"] = p.TraceID
-		data = append(data, receipt)
+	} else {
+		data, err = s.publishTraceProjectionBatchInTx(ctx, tx, org, items, generation, statisticsCapability...)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if enabled {
 		if err := tx.Commit(); err != nil {
 			return nil, err
 		}
+	}
+	return data, nil
+}
+
+func (s *oceanBaseStore) publishTraceProjectionBatchInTx(ctx context.Context, tx *sql.Tx, org string, items []traceProjection, generation int64, statisticsCapability ...bool) ([]any, error) {
+	type sourceKey struct{ spaceID, traceID string }
+	type sourceRow struct {
+		revision     int64
+		userID       string
+		agentProduct string
+		scopeValid   bool
+	}
+
+	receipts := make([]map[string]any, len(items))
+	eligibleIdx := make([]int, 0, len(items))
+	seenKeys := make(map[sourceKey]struct{}, len(items))
+	lockKeys := make([]sourceKey, 0, len(items))
+
+	for i, p := range items {
+		if p.MaintenanceGeneration != generation {
+			receipts[i] = readModelUnsupported("maintenance_generation_changed")
+			continue
+		}
+		eligibleIdx = append(eligibleIdx, i)
+		k := sourceKey{spaceID: p.SpaceID, traceID: p.TraceID}
+		if _, ok := seenKeys[k]; !ok {
+			seenKeys[k] = struct{}{}
+			lockKeys = append(lockKeys, k)
+		}
+	}
+
+	// 1. Match the raw writer's (space_id, trace_id) key order. ORDER BY controls
+	// result order, but the execution plan determines lock acquisition order.
+	// The maintenance fence row lock serializes publishers across processes,
+	// and the projection writer semaphore admits one writer per process.
+	sources := make(map[sourceKey]sourceRow, len(lockKeys))
+	if len(lockKeys) > 0 {
+		sort.Slice(lockKeys, func(i, j int) bool {
+			if lockKeys[i].spaceID != lockKeys[j].spaceID {
+				return lockKeys[i].spaceID < lockKeys[j].spaceID
+			}
+			return lockKeys[i].traceID < lockKeys[j].traceID
+		})
+		placeholders := make([]string, 0, len(lockKeys))
+		args := make([]any, 0, 1+2*len(lockKeys))
+		args = append(args, org)
+		for _, k := range lockKeys {
+			placeholders = append(placeholders, "(?,?)")
+			args = append(args, k.spaceID, k.traceID)
+		}
+		q := "SELECT space_id,trace_id,source_revision,user_id,agent_product,scope_valid FROM " + s.readModelTable("trace_sources") +
+			" WHERE org_id=? AND (space_id,trace_id) IN (" + strings.Join(placeholders, ",") + ") ORDER BY space_id,trace_id FOR UPDATE"
+		rows, err := tx.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var sid, tid string
+			var sr sourceRow
+			if err := rows.Scan(&sid, &tid, &sr.revision, &sr.userID, &sr.agentProduct, &sr.scopeValid); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			sources[sourceKey{spaceID: sid, traceID: tid}] = sr
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+
+	// 2. Validate CAS/scope and prepare multi-row INSERT + batch UPDATE.
+	columns := []string{"source_revision", "semantics_version", "projection_context", "start_ns", "end_ns", "agent_uuid", "agent_product", "user_id", "period", "duration", "status", "node_count", "environment", "scene", "scene_values_json", "username", "session_id", "name", "model", "search_text", "input_text", "output_text", "tags_json", "row_json", "preview_json"}
+	rowPlaceholder := "(" + strings.TrimSuffix(strings.Repeat("?,", 3+len(columns)), ",") + ")"
+
+	insertPlaceholders := make([]string, 0, len(eligibleIdx))
+	insertArgs := make([]any, 0, len(eligibleIdx)*(3+len(columns)))
+	updatePlaceholders := make([]string, 0, len(eligibleIdx))
+	updateArgs := make([]any, 0, 1+3*len(eligibleIdx))
+	updateArgs = append(updateArgs, org)
+	toPublish := make([]int, 0, len(eligibleIdx))
+
+	for _, i := range eligibleIdx {
+		p := items[i]
+		sr, ok := sources[sourceKey{spaceID: p.SpaceID, traceID: p.TraceID}]
+		if !ok {
+			receipts[i] = readModelUnsupported("source_not_enrolled")
+			continue
+		}
+		if !sr.scopeValid || p.UserID != sr.userID || p.AgentProduct != sr.agentProduct {
+			receipts[i] = readModelUnsupported("source_scope_unprojectable")
+			continue
+		}
+		if sr.revision != p.SourceRevision {
+			receipts[i] = readModelUnsupported("source_revision_changed")
+			continue
+		}
+		scenes, _ := json.Marshal(p.SceneValues)
+		if p.SceneValues == nil {
+			scenes = []byte("[]")
+		}
+		tags, _ := json.Marshal(p.Tags)
+		if p.Tags == nil {
+			tags = []byte("[]")
+		}
+		startNS, endNS, err := projectionTimes(p)
+		if err != nil {
+			return nil, err
+		}
+		insertPlaceholders = append(insertPlaceholders, rowPlaceholder)
+		insertArgs = append(insertArgs, org, p.SpaceID, p.TraceID, p.SourceRevision, p.SemanticsVersion, p.ProjectionContext, startNS, endNS, p.AgentUUID, p.AgentProduct, p.UserID, p.Period, p.Duration, p.Status, p.NodeCount, p.Environment, p.Scene, string(scenes), p.Username, p.SessionID, p.Name, p.Model, p.SearchText, p.InputText, p.OutputText, string(tags), string(p.Row), string(p.Preview))
+		updatePlaceholders = append(updatePlaceholders, "(?,?,?)")
+		updateArgs = append(updateArgs, p.SpaceID, p.TraceID, p.SourceRevision)
+		toPublish = append(toPublish, i)
+		receipts[i] = map[string]any{"supported": true, "published": true, "source_revision": sr.revision, "maintenance_generation": generation}
+	}
+
+	if len(toPublish) > 0 {
+		updates := make([]string, 0, len(columns))
+		for _, column := range columns {
+			updates = append(updates, column+"=VALUES("+column+")")
+		}
+		insertQuery := "INSERT INTO " + s.readModelTable("trace_projections") + " (org_id,space_id,trace_id," + strings.Join(columns, ",") + ") VALUES " + strings.Join(insertPlaceholders, ",") + " ON DUPLICATE KEY UPDATE " + strings.Join(updates, ",")
+		if _, err := tx.ExecContext(ctx, insertQuery, insertArgs...); err != nil {
+			return nil, err
+		}
+		for _, i := range toPublish {
+			if err := s.publishStatistics(ctx, tx, org, items[i], statisticsCapability...); err != nil {
+				return nil, err
+			}
+		}
+		updateQuery := "UPDATE " + s.readModelTable("trace_sources") + " SET dirty=FALSE WHERE org_id=? AND (space_id,trace_id,source_revision) IN (" + strings.Join(updatePlaceholders, ",") + ")"
+		if _, err := tx.ExecContext(ctx, updateQuery, updateArgs...); err != nil {
+			return nil, err
+		}
+	}
+
+	data := make([]any, len(items))
+	for i, r := range receipts {
+		r["trace_id"] = items[i].TraceID
+		data[i] = r
 	}
 	return data, nil
 }

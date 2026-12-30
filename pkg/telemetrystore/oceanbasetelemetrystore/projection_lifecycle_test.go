@@ -39,6 +39,12 @@ func expectLifecyclePreparationReady(mock sqlmock.Sqlmock, generation int64) {
 	mock.ExpectQuery("SELECT COUNT.*information_schema.COLUMNS.*COLUMN_NAME='summary_state'").
 		WithArgs("test_trace_list_rows").
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+	mock.ExpectQuery("SELECT GROUP_CONCAT\\(COLUMN_NAME ORDER BY SEQ_IN_INDEX\\) FROM information_schema.STATISTICS").
+		WithArgs("test_trace_projections", "idx_projection_space_period").
+		WillReturnRows(sqlmock.NewRows([]string{"columns"}).AddRow("org_id,space_id,period"))
+	mock.ExpectQuery("SELECT GROUP_CONCAT\\(COLUMN_NAME ORDER BY SEQ_IN_INDEX\\) FROM information_schema.STATISTICS").
+		WithArgs("test_trace_projections", "idx_projection_agent_uuid_period").
+		WillReturnRows(sqlmock.NewRows([]string{"columns"}).AddRow("org_id,space_id,agent_uuid,period"))
 }
 
 func expectLifecycleSummaries(mock sqlmock.Sqlmock, topicsReady, modelsReady bool) {

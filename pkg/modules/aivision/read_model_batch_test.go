@@ -38,9 +38,12 @@ func TestProjectionBatchKeepsPerTraceCASAndReceipts(t *testing.T) {
 	second.TraceID = "abc"
 	mock.ExpectBegin()
 	expectProjectionMaintenance(mock, true, true)
-	for _, p := range []traceProjection{first, second} {
-		mock.ExpectQuery("SELECT source_revision,user_id,agent_product,scope_valid").WithArgs("org", p.SpaceID, p.TraceID).WillReturnRows(sqlmock.NewRows([]string{"revision", "user", "product", "valid"}).AddRow(2, "owner", "product", true))
-	}
+	rows := sqlmock.NewRows([]string{"space_id", "trace_id", "revision", "user", "product", "valid"}).
+		AddRow(second.SpaceID, second.TraceID, 2, "owner", "product", true).
+		AddRow(first.SpaceID, first.TraceID, 2, "owner", "product", true)
+	mock.ExpectQuery("SELECT space_id,trace_id,source_revision,user_id,agent_product,scope_valid").
+		WithArgs("org", first.SpaceID, first.TraceID, second.SpaceID, second.TraceID).
+		WillReturnRows(rows)
 	mock.ExpectCommit()
 	// The second row is validated before the first is attempted, including its
 	// canonical identity. Make it valid while preserving a distinct ID.
