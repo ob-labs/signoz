@@ -258,6 +258,9 @@ func InitializeTraceReadModelMaintenance(ctx context.Context, db *sql.DB, prefix
 	return finishProjectionCleanup(ctx, db, prefix, lease, false)
 }
 
+// ErrProjectionIndexPending keeps the background worker idle until eligible.
+var ErrProjectionIndexPending = errors.New("projection index migration pending")
+
 // EnsureProjectionPeriodIndexes idempotently ensures additive period indexes
 // on existing trace_projections tables without blocking synchronous startup.
 func EnsureProjectionPeriodIndexes(ctx context.Context, db *sql.DB, prefix string) error {
@@ -272,7 +275,7 @@ func ensureProjectionPeriodIndexes(ctx context.Context, db projectionSchemaConne
 		{"idx_projection_space_period", "org_id,space_id,period"},
 		{"idx_projection_agent_uuid_period", "org_id,space_id,agent_uuid,period"},
 	} {
-		inspect := func() (bool, error) {
+		inspect := func(ctx context.Context, db projectionSchemaConnection) (bool, error) {
 			var columns sql.NullString
 			err := db.QueryRowContext(ctx, "SELECT GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND INDEX_NAME=?", table, idx.name).Scan(&columns)
 			if err != nil {
@@ -283,7 +286,7 @@ func ensureProjectionPeriodIndexes(ctx context.Context, db projectionSchemaConne
 			}
 			return columns.Valid, nil
 		}
-		if exists, err := inspect(); err != nil {
+		if exists, err := inspect(ctx, db); err != nil {
 			return err
 		} else if exists {
 			continue
@@ -291,17 +294,17 @@ func ensureProjectionPeriodIndexes(ctx context.Context, db projectionSchemaConne
 		stmt := fmt.Sprintf("CREATE INDEX %s ON %s (%s)", idx.name, tableName(prefix, "trace_projections"), idx.columns)
 		var err error
 		if pool, ok := db.(*sql.DB); ok {
-			err = withProjectionMigrationConnection(ctx, pool, func(conn *sql.Conn) error {
-				_, err := conn.ExecContext(ctx, stmt)
-				return err
-			})
+			err = createProjectionPeriodIndex(ctx, pool, prefix, stmt, inspect)
 		} else {
 			_, err = db.ExecContext(ctx, stmt)
+		}
+		if errors.Is(err, ErrProjectionIndexPending) {
+			return err
 		}
 		if err != nil {
 			var duplicate *mysql.MySQLError
 			if errors.As(err, &duplicate) && duplicate.Number == 1061 {
-				if exists, probeErr := inspect(); probeErr != nil {
+				if exists, probeErr := inspect(ctx, db); probeErr != nil {
 					return probeErr
 				} else if exists {
 					continue
@@ -311,6 +314,69 @@ func ensureProjectionPeriodIndexes(ctx context.Context, db projectionSchemaConne
 		}
 	}
 	return nil
+}
+
+// Lease each missing index independently so a pause between builds takes
+// effect before the next CREATE. Explicit schema repair already owns a lease.
+func createProjectionPeriodIndex(ctx context.Context, db *sql.DB, prefix, stmt string, inspect func(context.Context, projectionSchemaConnection) (bool, error)) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	table, err := projectionMaintenanceTable(prefix)
+	if err != nil {
+		return err
+	}
+	const eligible = "id=1 AND enabled=TRUE AND suspended=FALSE AND rebuild_required=FALSE AND schema_version=?"
+	var generation int64
+	err = db.QueryRowContext(ctx, "SELECT generation FROM "+table+" WHERE "+eligible, ProjectionSchemaVersion).Scan(&generation)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrProjectionIndexPending
+	}
+	if err != nil {
+		return err
+	}
+	owner, err := newProjectionCleanupOwner()
+	if err != nil {
+		return err
+	}
+	result, err := db.ExecContext(ctx, "UPDATE "+table+" SET migration_owner=?,migration_until=UNIX_TIMESTAMP()+300 WHERE "+eligible+" AND generation=? AND migration_until<UNIX_TIMESTAMP()", owner, ProjectionSchemaVersion, generation)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrProjectionIndexPending
+	}
+	uncertain := false
+	defer func() {
+		// A lost response can leave server-side DDL running. Let the lease
+		// expire in that case, as for additive summary migrations.
+		if uncertain {
+			return
+		}
+		releaseCtx, releaseCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer releaseCancel()
+		_, _ = db.ExecContext(releaseCtx, "UPDATE "+table+" SET migration_owner='',migration_until=0 WHERE id=1 AND migration_owner=? AND generation=?", owner, generation)
+	}()
+	return withProjectionMigrationConnection(ctx, db, func(conn *sql.Conn) error {
+		if exists, err := inspect(ctx, conn); err != nil || exists {
+			return err
+		}
+		var id int
+		err := conn.QueryRowContext(ctx, "SELECT id FROM "+table+" WHERE "+eligible+" AND generation=? AND migration_owner=? AND migration_until>UNIX_TIMESTAMP()", ProjectionSchemaVersion, generation, owner).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrProjectionIndexPending
+		}
+		if err != nil {
+			return err
+		}
+		_, err = conn.ExecContext(ctx, stmt)
+		var serverErr *mysql.MySQLError
+		uncertain = err != nil && !errors.As(err, &serverErr)
+		return err
+	})
 }
 
 // Shared schema repair does not change the accepted intent, latch or lease.

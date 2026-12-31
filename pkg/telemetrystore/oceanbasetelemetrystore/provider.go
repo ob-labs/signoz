@@ -116,6 +116,9 @@ func initializeProjectionModels(ctx context.Context, db *sql.DB, prefix string) 
 	// engines retain the complete metrics-window contract.
 	preparedErr := ingest.InitializeTraceListPreparationSchema(ctx, db, prefix)
 	indexErr := ingest.EnsureProjectionPeriodIndexes(ctx, db, prefix)
+	if stderrors.Is(indexErr, ingest.ErrProjectionIndexPending) {
+		return false, preparedErr
+	}
 	statisticsErr := stderrors.Join(preparedErr, indexErr, ingest.InitializeTraceStatistics(ctx, db, prefix))
 	// Restore compact summaries even when optional statistics inspection fails.
 	// Content failure retains coverage over compact metadata and a pending retry;

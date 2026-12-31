@@ -32,13 +32,37 @@ func expectLifecycleBaseReady(mock sqlmock.Sqlmock, generation int64) {
 	mock.ExpectQuery("SELECT COLUMN_TYPE,EXTRA,GENERATION_EXPRESSION").WithArgs("test_trace_projections", ingest.SessionTokenGeneratedBillableColumn).WillReturnRows(sqlmock.NewRows([]string{"kind", "extra", "expression"}).AddRow("tinyint(4)", "STORED GENERATED", ingest.SessionTokenGeneratedBillableExpr))
 }
 
-func expectLifecyclePreparationReady(mock sqlmock.Sqlmock, generation int64) {
+func expectLifecyclePreparationTables(mock sqlmock.Sqlmock, generation int64) {
 	expectLifecycleBaseReady(mock, generation)
 	mock.ExpectExec("CREATE TABLE IF NOT EXISTS .*trace_list_jobs").WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectExec("CREATE TABLE IF NOT EXISTS .*trace_list_rows").WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectQuery("SELECT COUNT.*information_schema.COLUMNS.*COLUMN_NAME='summary_state'").
 		WithArgs("test_trace_list_rows").
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+}
+
+func TestProjectionLifecyclePendingPeriodIndexDoesNotBlockStartup(t *testing.T) {
+	t.Setenv("SIGNOZ_AIVISION_PROJECTION_MAINTENANCE_ENABLED", "true")
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+	expectLifecycleBaseReady(mock, 3)
+	complete, err := initializeProjectionModelsForStartup(context.Background(), db, "test")
+	require.NoError(t, err)
+	require.False(t, complete)
+
+	expectLifecyclePreparationTables(mock, 3)
+	mock.ExpectQuery("SELECT GROUP_CONCAT").WithArgs("test_trace_projections", "idx_projection_space_period").
+		WillReturnRows(sqlmock.NewRows([]string{"columns"}).AddRow(nil))
+	mock.ExpectQuery("SELECT generation FROM").WillReturnRows(sqlmock.NewRows([]string{"generation"}))
+	complete, err = initializeModelsForLifecycle(context.Background(), db)
+	require.NoError(t, err)
+	require.False(t, complete)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func expectLifecyclePreparationReady(mock sqlmock.Sqlmock, generation int64) {
+	expectLifecyclePreparationTables(mock, generation)
 	mock.ExpectQuery("SELECT GROUP_CONCAT\\(COLUMN_NAME ORDER BY SEQ_IN_INDEX\\) FROM information_schema.STATISTICS").
 		WithArgs("test_trace_projections", "idx_projection_space_period").
 		WillReturnRows(sqlmock.NewRows([]string{"columns"}).AddRow("org_id,space_id,period"))

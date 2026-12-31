@@ -281,7 +281,7 @@ func TestProjectionPeriodIndexesRejectWrongColumnOrder(t *testing.T) {
 }
 
 func TestCurrentProjectionSchemaAddsMissingIndexWithoutRebuild(t *testing.T) {
-	for _, concurrent := range []bool{false, true} {
+	for _, outcome := range []string{"success", "duplicate", "cancelled", "paused", "rejected", "installed"} {
 		db, mock, err := sqlmock.New()
 		if err != nil {
 			t.Fatal(err)
@@ -289,20 +289,44 @@ func TestCurrentProjectionSchemaAddsMissingIndexWithoutRebuild(t *testing.T) {
 		defer db.Close()
 		expectPeriodIndex(mock, "idx_projection_space_period", "org_id,space_id,period")
 		expectPeriodIndex(mock, "idx_projection_agent_uuid_period", nil)
+		mock.ExpectQuery("SELECT generation FROM").WillReturnRows(sqlmock.NewRows([]string{"generation"}).AddRow(3))
+		mock.ExpectExec("UPDATE .* SET migration_owner=").WithArgs(sqlmock.AnyArg(), ProjectionSchemaVersion, 3).WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectQuery("SELECT @@session.ob_query_timeout").WillReturnRows(sqlmock.NewRows([]string{"timeout"}).AddRow(123))
 		mock.ExpectExec("SET SESSION ob_query_timeout=120000000").WillReturnResult(sqlmock.NewResult(0, 0))
-		create := mock.ExpectExec(regexp.QuoteMeta("CREATE INDEX idx_projection_agent_uuid_period ON `test_trace_projections` (org_id,space_id,agent_uuid,period)"))
-		if concurrent {
-			create.WillReturnError(&mysql.MySQLError{Number: 1061})
+		if outcome == "installed" {
+			expectPeriodIndex(mock, "idx_projection_agent_uuid_period", "org_id,space_id,agent_uuid,period")
 		} else {
-			create.WillReturnResult(sqlmock.NewResult(0, 0))
+			expectPeriodIndex(mock, "idx_projection_agent_uuid_period", nil)
+			rows := sqlmock.NewRows([]string{"id"})
+			if outcome != "paused" {
+				rows.AddRow(1)
+			}
+			mock.ExpectQuery("SELECT id FROM").WithArgs(ProjectionSchemaVersion, 3, sqlmock.AnyArg()).WillReturnRows(rows)
+			if outcome != "paused" {
+				create := mock.ExpectExec(regexp.QuoteMeta("CREATE INDEX idx_projection_agent_uuid_period ON `test_trace_projections` (org_id,space_id,agent_uuid,period)"))
+				switch outcome {
+				case "duplicate":
+					create.WillReturnError(&mysql.MySQLError{Number: 1061})
+				case "cancelled":
+					create.WillReturnError(context.Canceled)
+				case "rejected":
+					create.WillReturnError(&mysql.MySQLError{Number: 1142})
+				default:
+					create.WillReturnResult(sqlmock.NewResult(0, 0))
+				}
+			}
 		}
 		mock.ExpectExec("SET SESSION ob_query_timeout=123").WillReturnResult(sqlmock.NewResult(0, 0))
-		if concurrent {
+		if outcome != "cancelled" {
+			mock.ExpectExec("UPDATE .* SET migration_owner='',migration_until=0 WHERE id=1 AND migration_owner=").WithArgs(sqlmock.AnyArg(), 3).WillReturnResult(sqlmock.NewResult(0, 1))
+		}
+		if outcome == "duplicate" {
 			expectPeriodIndex(mock, "idx_projection_agent_uuid_period", "org_id,space_id,agent_uuid,period")
 		}
-		if err := EnsureProjectionPeriodIndexes(context.Background(), db, "test"); err != nil {
-			t.Fatal(err)
+		err = EnsureProjectionPeriodIndexes(context.Background(), db, "test")
+		wantErr := outcome == "paused" || outcome == "cancelled" || outcome == "rejected"
+		if (err != nil) != wantErr || errors.Is(err, ErrProjectionIndexPending) != (outcome == "paused") {
+			t.Fatalf("%s: %v", outcome, err)
 		}
 		if err := mock.ExpectationsWereMet(); err != nil {
 			t.Fatal(err)
