@@ -261,6 +261,79 @@ func expectHealthyMaintenanceInitialization(mock sqlmock.Sqlmock) {
 	expectHealthyProjectionSchema(mock)
 }
 
+func expectPeriodIndex(mock sqlmock.Sqlmock, name string, columns any) {
+	mock.ExpectQuery("SELECT GROUP_CONCAT.*information_schema.STATISTICS").WithArgs("test_trace_projections", name).WillReturnRows(sqlmock.NewRows([]string{"columns"}).AddRow(columns))
+}
+
+func TestProjectionPeriodIndexesRejectWrongColumnOrder(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	expectPeriodIndex(mock, "idx_projection_space_period", "org_id,period,space_id")
+	if err := EnsureProjectionPeriodIndexes(context.Background(), db, "test"); err == nil {
+		t.Fatal("accepted period index with the wrong column order")
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCurrentProjectionSchemaAddsMissingIndexWithoutRebuild(t *testing.T) {
+	for _, outcome := range []string{"success", "duplicate", "cancelled", "paused", "rejected", "installed"} {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		expectPeriodIndex(mock, "idx_projection_space_period", "org_id,space_id,period")
+		expectPeriodIndex(mock, "idx_projection_agent_uuid_period", nil)
+		mock.ExpectQuery("SELECT generation FROM").WillReturnRows(sqlmock.NewRows([]string{"generation"}).AddRow(3))
+		mock.ExpectExec("UPDATE .* SET migration_owner=").WithArgs(sqlmock.AnyArg(), ProjectionSchemaVersion, 3).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery("SELECT @@session.ob_query_timeout").WillReturnRows(sqlmock.NewRows([]string{"timeout"}).AddRow(123))
+		mock.ExpectExec("SET SESSION ob_query_timeout=120000000").WillReturnResult(sqlmock.NewResult(0, 0))
+		if outcome == "installed" {
+			expectPeriodIndex(mock, "idx_projection_agent_uuid_period", "org_id,space_id,agent_uuid,period")
+		} else {
+			expectPeriodIndex(mock, "idx_projection_agent_uuid_period", nil)
+			rows := sqlmock.NewRows([]string{"id"})
+			if outcome != "paused" {
+				rows.AddRow(1)
+			}
+			mock.ExpectQuery("SELECT id FROM").WithArgs(ProjectionSchemaVersion, 3, sqlmock.AnyArg()).WillReturnRows(rows)
+			if outcome != "paused" {
+				create := mock.ExpectExec(regexp.QuoteMeta("CREATE INDEX idx_projection_agent_uuid_period ON `test_trace_projections` (org_id,space_id,agent_uuid,period)"))
+				switch outcome {
+				case "duplicate":
+					create.WillReturnError(&mysql.MySQLError{Number: 1061})
+				case "cancelled":
+					create.WillReturnError(context.Canceled)
+				case "rejected":
+					create.WillReturnError(&mysql.MySQLError{Number: 1142})
+				default:
+					create.WillReturnResult(sqlmock.NewResult(0, 0))
+				}
+			}
+		}
+		mock.ExpectExec("SET SESSION ob_query_timeout=123").WillReturnResult(sqlmock.NewResult(0, 0))
+		if outcome != "cancelled" {
+			mock.ExpectExec("UPDATE .* SET migration_owner='',migration_until=0 WHERE id=1 AND migration_owner=").WithArgs(sqlmock.AnyArg(), 3).WillReturnResult(sqlmock.NewResult(0, 1))
+		}
+		if outcome == "duplicate" {
+			expectPeriodIndex(mock, "idx_projection_agent_uuid_period", "org_id,space_id,agent_uuid,period")
+		}
+		err = EnsureProjectionPeriodIndexes(context.Background(), db, "test")
+		wantErr := outcome == "paused" || outcome == "cancelled" || outcome == "rejected"
+		if (err != nil) != wantErr || errors.Is(err, ErrProjectionIndexPending) != (outcome == "paused") {
+			t.Fatalf("%s: %v", outcome, err)
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func expectHealthyProjectionSchema(mock sqlmock.Sqlmock) {
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT COUNT(*) FROM information_schema.TABLES")).WithArgs("test_trace_sources", "test_trace_projections", "test_trace_projection_coverage").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(3))
 	for _, column := range projectionTokenColumns() {

@@ -90,8 +90,17 @@ func TestAgentPricingInventoryLongWindows(t *testing.T) {
 		spans = append(spans, parent)
 	}
 	f.insert(t, spans)
-	_, err = store.backfillTraceSources(ctx, org, space, 500)
-	require.NoError(t, err)
+	// The backfill call can return partial progress after its time budget.
+	for {
+		result, err := store.backfillTraceSources(ctx, org, space, 500)
+		require.NoError(t, err)
+		progress := result.(map[string]any)
+		require.Equal(t, true, progress["supported"])
+		if progress["complete"] == true {
+			break
+		}
+		require.Positive(t, progress["enrolled"])
+	}
 	t.Run("receipt_layouts", func(t *testing.T) {
 		checkPricingReceiptLayouts(t, store, org, prefix, f)
 	})
@@ -196,6 +205,14 @@ func TestAgentPricingInventoryLongWindows(t *testing.T) {
 				return
 			}
 			r = r.WithContext(authtypes.NewContextWithClaims(r.Context(), authtypes.Claims{OrgID: org}))
+			// The legacy budget check reads 25 MiB over the remote database link
+			// before returning 3036. Keep the ordinary inventory timeout unchanged.
+			if samples == 0 && strings.HasSuffix(r.URL.Path, "/metrics-window") && r.Header.Get("X-AIVision-Pricing-Inventory") == "" {
+				legacy := *h
+				legacy.cfg.QueryTimeout = 180 * time.Second
+				legacy.ReadModel(w, r)
+				return
+			}
 			h.ReadModel(w, r)
 		}))
 		defer server.Close()

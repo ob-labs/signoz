@@ -81,7 +81,6 @@ func TestPublicationStatisticsProof(t *testing.T) {
 	mock.ExpectBegin()
 	tx, err := db.Begin()
 	require.NoError(t, err)
-	defer tx.Rollback()
 	for _, v := range []struct {
 		tables, columns, keys, matches int
 		extra                          string
@@ -99,6 +98,8 @@ func TestPublicationStatisticsProof(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, v.ok, ok)
 	}
+	mock.ExpectRollback()
+	require.NoError(t, tx.Rollback())
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -109,7 +110,6 @@ func TestPublicationStatisticsMissingReceiptAndQueryFailure(t *testing.T) {
 	mock.ExpectBegin()
 	tx, err := db.Begin()
 	require.NoError(t, err)
-	defer tx.Rollback()
 
 	const query = "information_schema.TABLES.*information_schema.COLUMNS.*CROSS JOIN.*information_schema.STATISTICS"
 	rows := sqlmock.NewRows([]string{"tables", "columns", "keys", "matches", "kind", "extra", "expr"})

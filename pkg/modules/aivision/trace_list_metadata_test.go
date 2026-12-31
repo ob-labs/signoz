@@ -58,7 +58,7 @@ func TestOceanBaseTraceListMetadata(t *testing.T) {
 	f.insert(t, []tracePageIntegrationSpan{root, child})
 	// A generated input crosses the raw Span source ceiling without
 	// transferring the content into the test process.
-	_, err := db.Exec("UPDATE "+f.table+" SET attributes=JSON_OBJECT('gen_ai.input.messages',REPEAT('x',?)) WHERE span_id=?", 32<<20, child.spanID)
+	_, err := db.Exec("UPDATE "+f.table+" SET attributes=JSON_OBJECT('gen_ai.input.messages',"+traceFixtureRepeatSQL('x', 32<<20)+") WHERE span_id=?", child.spanID)
 	require.NoError(t, err)
 	_, err = s.backfillTraceSources(ctx, org, "space", 100)
 	require.NoError(t, err)

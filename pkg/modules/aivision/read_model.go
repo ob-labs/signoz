@@ -452,7 +452,7 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 			options := dirtyPageOptions{requireTopics: requested}
 			if values, present := r.URL.Query()["pending_after_trace_id"]; present {
 				if len(values) != 1 || (values[0] != "" && !readModelTraceID.MatchString(values[0])) {
-					err = fmt.Errorf("invalid pending_after_trace_id")
+					err = errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid pending_after_trace_id")
 					break
 				}
 				options.pendingAfter = &values[0]
@@ -787,7 +787,7 @@ func (s *oceanBaseStore) dirtyTraceSources(ctx context.Context, org, space, proj
 	return result, nil
 }
 func (s *oceanBaseStore) publishTraceProjection(ctx context.Context, org string, p traceProjection) (any, error) {
-	release, err := ingest.AdmitProjectionWriter(ctx, "publish")
+	release, err := ingest.AdmitProjectionWriter(ctx, s.logger, "publish")
 	if err != nil {
 		return nil, err
 	}
@@ -972,7 +972,7 @@ func (s *oceanBaseStore) backfillTraceSources(ctx context.Context, org, space st
 
 func (s *oceanBaseStore) backfillTraceSourceChunk(ctx context.Context, org, space string, generation int64, limit int) (traceBackfillProgress, string, error) {
 	progress := traceBackfillProgress{generation: generation}
-	release, err := ingest.AdmitProjectionWriter(ctx, "backfill")
+	release, err := ingest.AdmitProjectionWriter(ctx, s.logger, "backfill")
 	if err != nil {
 		return progress, "", err
 	}

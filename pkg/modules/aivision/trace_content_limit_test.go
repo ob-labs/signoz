@@ -71,11 +71,11 @@ func TestOceanBaseBoundedContentDetail(t *testing.T) {
 
 	// One oversized Span, then two individually admissible Spans with
 	// excessive combined width. Only the selected Agent counts toward a gate.
-	_, err = db.Exec("UPDATE "+f.table+" SET attributes=JSON_OBJECT('gen_ai.input.messages',REPEAT('x',?)) WHERE span_id=?", 33<<20, child.spanID)
+	_, err = db.Exec("UPDATE "+f.table+" SET attributes=JSON_OBJECT('gen_ai.input.messages',"+traceFixtureRepeatSQL('x', 33<<20)+") WHERE span_id=?", child.spanID)
 	require.NoError(t, err)
 	detail("agent", true, http.StatusRequestEntityTooLarge)
 	detail("foreign", true, http.StatusNotFound)
-	_, err = db.Exec("UPDATE "+f.table+" SET attributes=JSON_OBJECT('gen_ai.input.messages',REPEAT('x',?)) WHERE trace_id=?", 17<<20, root.traceID)
+	_, err = db.Exec("UPDATE "+f.table+" SET attributes=JSON_OBJECT('gen_ai.input.messages',"+traceFixtureRepeatSQL('x', 17<<20)+") WHERE trace_id=?", root.traceID)
 	require.NoError(t, err)
 	detail("", true, http.StatusRequestEntityTooLarge)
 }

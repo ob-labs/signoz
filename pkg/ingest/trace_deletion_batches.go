@@ -4,9 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/SigNoz/signoz/pkg/errors"
 )
 
 const traceCoordinationBatchSize = 200
@@ -161,7 +162,7 @@ func (s traceDeletionStore) findRetainedTraceKeys(ctx context.Context, tx *sql.T
 				}
 				if source < 0 || source >= len(retained) {
 					rows.Close()
-					return nil, fmt.Errorf("unexpected retained key source %d", source)
+					return nil, errors.NewInternalf(errors.CodeInternal, "unexpected retained key source %d", source)
 				}
 				if retained[source] == nil {
 					retained[source] = map[traceSourceKey]bool{}

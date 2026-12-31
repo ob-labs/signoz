@@ -2,12 +2,12 @@ package aivision
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
 	"strings"
 
+	"github.com/SigNoz/signoz/pkg/errors"
 	"github.com/SigNoz/signoz/pkg/ingest"
 	"github.com/go-sql-driver/mysql"
 )
@@ -34,7 +34,9 @@ func (s *oceanBaseStore) snapshotTraceBatch(ctx context.Context, org, space stri
 		rollbackErr := tx.Rollback()
 		var dbErr *mysql.MySQLError
 		if rollbackErr == nil && len(ids) > 1 && ctx.Err() == nil && errors.As(err, &dbErr) && dbErr.Number == 4012 {
-			slog.Warn("splitting timed out OceanBase snapshot", "count", len(ids), "code", dbErr.Number)
+			if s.logger != nil {
+				s.logger.WarnContext(ctx, "splitting timed out OceanBase snapshot", slog.Int("count", len(ids)), slog.Int("code", int(dbErr.Number)))
+			}
 			response, err = readModelUnsupported("source_batch_payload_limit"), nil
 		}
 	}()

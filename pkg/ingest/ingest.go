@@ -331,7 +331,7 @@ func (ep *endpoint) insertRows(ctx context.Context, table, columns, upsert strin
 		return nil
 	}
 	if table == ep.tracesTable {
-		release, err := AdmitProjectionWriter(ctx, "ingest")
+		release, err := AdmitProjectionWriter(ctx, ep.logger, "ingest")
 		if err != nil {
 			return err
 		}
@@ -339,7 +339,7 @@ func (ep *endpoint) insertRows(ctx context.Context, table, columns, upsert strin
 	}
 	tx, err := ep.db.BeginTx(ctx, nil)
 	if err != nil {
-		return storageBeginError{fmt.Errorf("begin transaction for %s: %w", table, err)}
+		return storageBeginError{errors.WrapInternalf(err, errors.CodeInternal, "begin transaction for %s", table)}
 	}
 	defer func() { _ = tx.Rollback() }()
 	tracking := false
@@ -386,12 +386,12 @@ func (ep *endpoint) insertRows(ctx context.Context, table, columns, upsert strin
 	} else {
 		stmt, err := tx.PrepareContext(ctx, "INSERT INTO "+table+columns+upsert)
 		if err != nil {
-			return fmt.Errorf("prepare upsert for %s: %w", table, err)
+			return errors.WrapInternalf(err, errors.CodeInternal, "prepare upsert for %s", table)
 		}
 		defer stmt.Close()
 		for _, row := range rows {
 			if _, err := stmt.ExecContext(ctx, row...); err != nil {
-				return fmt.Errorf("upsert row into %s: %w", table, err)
+				return errors.WrapInternalf(err, errors.CodeInternal, "upsert row into %s", table)
 			}
 		}
 	}
@@ -416,7 +416,7 @@ func (ep *endpoint) insertRows(ctx context.Context, table, columns, upsert strin
 func insertSpanChunks(ctx context.Context, tx *sql.Tx, table string, rows [][]any) error {
 	columns, tuple, ok := strings.Cut(spanInsertColumns, " VALUES ")
 	if !ok {
-		return fmt.Errorf("invalid span insert template")
+		return errors.NewInternalf(errors.CodeInternal, "invalid span insert template")
 	}
 	for len(rows) > 0 {
 		args := make([]any, 0, 31*min(len(rows), 64))
@@ -442,7 +442,7 @@ func insertSpanChunks(ctx context.Context, tx *sql.Tx, table string, rows [][]an
 		}
 		query := "INSERT INTO " + table + columns + " VALUES " + tuple + strings.Repeat(","+tuple, n-1) + spanUpsert
 		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
-			return fmt.Errorf("upsert span chunk: %w", err)
+			return errors.WrapInternalf(err, errors.CodeInternal, "upsert span chunk")
 		}
 		rows = rows[n:]
 	}

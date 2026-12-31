@@ -2,7 +2,9 @@ package aivision
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,7 +14,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func newTraceIsolationStore(t *testing.T) (*oceanBaseStore, tracePageIntegrationFixture) {
+// OceanBase limits each REPEAT result to max_allowed_packet. Concatenate
+// smaller runs on the server so the stored fixture keeps its exact byte size.
+func traceFixtureRepeatSQL(ch byte, size int) string {
+	var runs []string
+	for size > 0 {
+		n := min(size, 8<<20)
+		runs = append(runs, fmt.Sprintf("REPEAT('%c',%d)", ch, n))
+		size -= n
+	}
+	return "CONCAT(" + strings.Join(runs, ",") + ")"
+}
+
+func newTraceIsolationStore(t *testing.T, queryTimeout time.Duration) (*oceanBaseStore, tracePageIntegrationFixture) {
 	t.Helper()
 	db, prefix, org := newPreparedTraceListDB(t)
 	ctx := context.Background()
@@ -20,6 +34,9 @@ func newTraceIsolationStore(t *testing.T) (*oceanBaseStore, tracePageIntegration
 	cfg.Provider = "oceanbase"
 	cfg.OceanBase.DSN = os.Getenv("SIGNOZ_TEST_OCEANBASE_DSN")
 	cfg.OceanBase.TablePrefix = prefix
+	if queryTimeout > 0 {
+		cfg.OceanBase.QueryTimeout = queryTimeout
+	}
 	settings := instrumentationtest.New().ToProviderSettings()
 	backend, err := oceanbasetelemetrystore.New(ctx, settings, cfg)
 	require.NoError(t, err)
@@ -31,7 +48,7 @@ func newTraceIsolationStore(t *testing.T) (*oceanBaseStore, tracePageIntegration
 
 func TestOceanBaseTraceOutlineIsolatesOversizedSpan(t *testing.T) {
 	ctx := context.Background()
-	store, f := newTraceIsolationStore(t)
+	store, f := newTraceIsolationStore(t, 0)
 	db, org := f.db, f.org
 	root, child := f.pair("scope", 1)
 	child.attributes["gen_ai.input.messages"] = "small"
@@ -42,11 +59,11 @@ func TestOceanBaseTraceOutlineIsolatesOversizedSpan(t *testing.T) {
 	f.insert(t, []tracePageIntegrationSpan{root, child, withEvents, withPayload})
 	// Build large bodies in storage so the test never transfers them.
 	for id, assignment := range map[string]string{
-		root.spanID:        "attributes=JSON_OBJECT('gen_ai.input.messages',REPEAT('x',?))",
-		withEvents.spanID:  "events=JSON_ARRAY(JSON_OBJECT('body',REPEAT('y',?)))",
-		withPayload.spanID: "payload=JSON_OBJECT('attributes',JSON_OBJECT('gen_ai.output.messages',REPEAT('z',?)))",
+		root.spanID:        "attributes=JSON_OBJECT('gen_ai.input.messages'," + traceFixtureRepeatSQL('x', 33<<20) + ")",
+		withEvents.spanID:  "events=JSON_ARRAY(JSON_OBJECT('body'," + traceFixtureRepeatSQL('y', 33<<20) + "))",
+		withPayload.spanID: "payload=JSON_OBJECT('attributes',JSON_OBJECT('gen_ai.output.messages'," + traceFixtureRepeatSQL('z', 33<<20) + "))",
 	} {
-		_, err := db.Exec("UPDATE "+f.table+" SET "+assignment+" WHERE org_id=? AND trace_id=? AND span_id=?", 33<<20, org, root.traceID, id)
+		_, err := db.Exec("UPDATE "+f.table+" SET "+assignment+" WHERE org_id=? AND trace_id=? AND span_id=?", org, root.traceID, id)
 		require.NoError(t, err)
 	}
 	params := nativeListParams{
@@ -101,7 +118,8 @@ func TestOceanBaseTraceOutlineIsolatesOversizedSpan(t *testing.T) {
 // Exercise the actual stored byte count, including the per-Span overhead.
 func TestOceanBaseTraceOutlineByteBoundary(t *testing.T) {
 	ctx := context.Background()
-	store, f := newTraceIsolationStore(t)
+	// A remote 32 MiB read can take over a minute. This checks byte limits, not latency.
+	store, f := newTraceIsolationStore(t, 180*time.Second)
 	db, org := f.db, f.org
 	root, child := f.pair("scope", 1)
 	_, last := f.pair("scope", 2)
@@ -114,7 +132,7 @@ func TestOceanBaseTraceOutlineByteBoundary(t *testing.T) {
 		sizeSQL := "SELECT " + nativeSpanSourceBytesSQL() + " FROM " + f.table + " WHERE span_id=?"
 		require.NoError(t, db.QueryRow(sizeSQL, id).Scan(&base))
 		target := (32 << 20) + i - 1
-		_, err = db.Exec("UPDATE "+f.table+" SET events=JSON_ARRAY(REPEAT('x',?)) WHERE span_id=?", target-base, id)
+		_, err = db.Exec("UPDATE "+f.table+" SET events=JSON_ARRAY("+traceFixtureRepeatSQL('x', target-base)+") WHERE span_id=?", id)
 		require.NoError(t, err)
 		var stored int
 		require.NoError(t, db.QueryRow(sizeSQL, id).Scan(&stored))

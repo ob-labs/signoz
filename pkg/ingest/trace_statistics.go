@@ -5,12 +5,13 @@ package ingest
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/SigNoz/signoz/pkg/errors"
 )
 
 const StatisticsReceiptColumn = "statistics_receipt_v1"
@@ -73,7 +74,7 @@ func statisticsReceiptMatches(kind, extra, expression string) bool {
 
 func TraceStatisticsSchemaReady(ctx context.Context, db statisticsSchemaReader, prefix string) (bool, error) {
 	if !tablePrefixPattern.MatchString(prefix) {
-		return false, fmt.Errorf("invalid table prefix")
+		return false, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid table prefix")
 	}
 	var count int
 	if e := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (?,?)", prefix+"_trace_statistics", prefix+"_call_statistics").Scan(&count); e != nil {
@@ -148,7 +149,7 @@ const statisticsPrimaryQuery = `SELECT COUNT(*) AS pk_count,COALESCE(SUM(CASE WH
 // and primary keys in one round trip using the current transaction.
 func PublicationStatisticsReady(ctx context.Context, tx *sql.Tx, prefix string) (bool, error) {
 	if !tablePrefixPattern.MatchString(prefix) {
-		return false, fmt.Errorf("invalid table prefix")
+		return false, errors.NewInvalidInputf(errors.CodeInvalidInput, "invalid table prefix")
 	}
 	columns, values, expected := statisticsColumnQuery(prefix)
 	trace, calls := prefix+"_trace_statistics", prefix+"_call_statistics"

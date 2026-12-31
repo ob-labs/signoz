@@ -11,12 +11,12 @@ import (
 
 func TestProjectionWriterQueue(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		release, err := AdmitProjectionWriter(t.Context(), "publish")
+		release, err := AdmitProjectionWriter(t.Context(), testLogger(), "publish")
 		require.NoError(t, err)
 		order := make(chan string, 3)
 		enqueue := func(ctx context.Context, name string) {
 			go func() {
-				done, err := AdmitProjectionWriter(ctx, name)
+				done, err := AdmitProjectionWriter(ctx, testLogger(), name)
 				if err != nil {
 					order <- err.Error()
 					return

@@ -186,24 +186,9 @@ func boolInt(value bool) int {
 }
 
 func (s *oceanBaseStore) publishStatistics(ctx context.Context, tx *sql.Tx, org string, p traceProjection, capability ...bool) error {
-	facts, e := parseTraceStatistics(p)
-	if e != nil {
+	facts, eligible, e := publicationFacts(p)
+	if e != nil || facts == nil {
 		return e
-	}
-	eligible := facts != nil
-	if facts == nil {
-		var row struct {
-			Statistics *statisticsFacts `json:"_statistics"`
-		}
-		decoder := json.NewDecoder(strings.NewReader(string(p.Row)))
-		decoder.UseNumber()
-		if e = decoder.Decode(&row); e != nil {
-			return e
-		}
-		if row.Statistics == nil || row.Statistics.Version != traceStatisticsVersion {
-			return nil
-		}
-		facts = row.Statistics
 	}
 	ready := false
 	if len(capability) > 0 {
@@ -224,14 +209,47 @@ func (s *oceanBaseStore) publishStatistics(ctx context.Context, tx *sql.Tx, org 
 			return e
 		}
 	}
-	trace := facts.Trace
-	if _, e = tx.ExecContext(ctx, "INSERT INTO "+s.readModelTable("trace_statistics")+" (org_id,space_id,trace_id,source_revision,projection_context,receipt,eligible,span_count,generation_count,tool_count,latency_ms,error_count) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", org, p.SpaceID, p.TraceID, p.SourceRevision, p.ProjectionContext, facts.Receipt, eligible, trace.SpanCount, trace.GenerationCount, trace.ToolCount, trace.Latency, trace.ErrorCount); e != nil {
+	if e = insertTraceStatistics(ctx, tx, s.readModelTable("trace_statistics"), 1, statisticsArgs(org, p, facts, eligible)); e != nil || !eligible {
 		return e
 	}
-	if !eligible {
-		return nil
+	return insertCallStatisticsRows(ctx, tx, s.readModelTable("call_statistics"), appendStatisticsCalls(nil, org, p, facts))
+}
+
+func publicationFacts(p traceProjection) (*statisticsFacts, bool, error) {
+	facts, e := parseTraceStatistics(p)
+	if e != nil {
+		return nil, false, e
 	}
-	rows := make([][]any, 0, len(facts.Calls))
+	eligible := facts != nil
+	if facts == nil {
+		var row struct {
+			Statistics *statisticsFacts `json:"_statistics"`
+		}
+		decoder := json.NewDecoder(strings.NewReader(string(p.Row)))
+		decoder.UseNumber()
+		if e = decoder.Decode(&row); e != nil {
+			return nil, false, e
+		}
+		if row.Statistics == nil || row.Statistics.Version != traceStatisticsVersion {
+			return nil, false, nil
+		}
+		facts = row.Statistics
+	}
+	return facts, eligible, nil
+}
+
+func statisticsArgs(org string, p traceProjection, facts *statisticsFacts, eligible bool) []any {
+	trace := facts.Trace
+	return []any{org, p.SpaceID, p.TraceID, p.SourceRevision, p.ProjectionContext, facts.Receipt, eligible, trace.SpanCount, trace.GenerationCount, trace.ToolCount, trace.Latency, trace.ErrorCount}
+}
+
+func insertTraceStatistics(ctx context.Context, tx *sql.Tx, table string, n int, args []any) error {
+	const tuple = "(?,?,?,?,?,?,?,?,?,?,?,?)"
+	_, err := tx.ExecContext(ctx, "INSERT INTO "+table+" (org_id,space_id,trace_id,source_revision,projection_context,receipt,eligible,span_count,generation_count,tool_count,latency_ms,error_count) VALUES "+tuple+strings.Repeat(","+tuple, n-1), args...)
+	return err
+}
+
+func appendStatisticsCalls(rows [][]any, org string, p traceProjection, facts *statisticsFacts) [][]any {
 	for _, call := range facts.Calls {
 		values := []any{org, p.SpaceID, p.TraceID, call.ID, call.Kind, call.StartNS, call.Model, call.Provider, call.Ambiguous}
 		for _, value := range []json.RawMessage{call.Input, call.Output, call.Total, call.CacheRead, call.CacheWrite, call.Reasoning} {
@@ -245,10 +263,71 @@ func (s *oceanBaseStore) publishStatistics(ctx context.Context, tx *sql.Tx, org 
 		values = append(values, call.Cost.Currency)
 		rows = append(rows, values)
 	}
+	return rows
+}
+
+// The caller holds the maintenance fence and source locks for at most 25
+// projections. Only CAS winners with a current envelope replace contributions.
+func (s *oceanBaseStore) publishStatisticsBatch(ctx context.Context, tx *sql.Tx, org string, items []traceProjection, indices []int, capability ...bool) error {
+	if len(indices) < 2 || len(capability) == 0 {
+		for _, i := range indices {
+			if err := s.publishStatistics(ctx, tx, org, items[i], capability...); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	keys := []any{org}
+	var traces []any
+	type contribution struct {
+		p     traceProjection
+		facts *statisticsFacts
+	}
+	var eligibleCalls []contribution
+	for _, i := range indices {
+		p := items[i]
+		facts, eligible, err := publicationFacts(p)
+		if err != nil {
+			return err
+		}
+		if facts == nil || !capability[0] {
+			continue
+		}
+		keys = append(keys, p.SpaceID, p.TraceID)
+		traces = append(traces, statisticsArgs(org, p, facts, eligible)...)
+		if eligible {
+			eligibleCalls = append(eligibleCalls, contribution{p, facts})
+		}
+	}
+	n := (len(keys) - 1) / 2
+	if n == 0 {
+		return nil
+	}
+	where := " WHERE org_id=? AND (space_id,trace_id) IN ((?,?)" + strings.Repeat(",(?,?)", n-1) + ")"
+	for _, suffix := range []string{"call_statistics", "trace_statistics"} {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM "+s.readModelTable(suffix)+where, keys...); err != nil {
+			return err
+		}
+	}
+	if err := insertTraceStatistics(ctx, tx, s.readModelTable("trace_statistics"), n, traces); err != nil {
+		return err
+	}
+	var rows [][]any
+	for _, c := range eligibleCalls {
+		rows = appendStatisticsCalls(rows, org, c.p, c.facts)
+		if len(rows) >= maxCallStatisticsRows {
+			if err := insertCallStatisticsRows(ctx, tx, s.readModelTable("call_statistics"), rows); err != nil {
+				return err
+			}
+			rows = nil
+		}
+	}
 	return insertCallStatisticsRows(ctx, tx, s.readModelTable("call_statistics"), rows)
 }
 
-// insertCallStatisticsRows writes every call contribution of one Trace inside
+const maxCallStatisticsRows = 256
+
+// insertCallStatisticsRows writes call contributions inside
 // the caller's transaction, in the caller's order. The maintenance fence is
 // held until that transaction commits, so a Trace with many observations must
 // not spend one statement round trip per row on a high-latency connection.
@@ -260,7 +339,7 @@ func insertCallStatisticsRows(ctx context.Context, tx *sql.Tx, table string, row
 	// A Trace with hundreds of calls must not cost one statement per 64 rows:
 	// the fence is held until commit, so statement count is lock time. The
 	// byte bound still splits rows that carry large values.
-	const maxRows = 256
+	const maxRows = maxCallStatisticsRows
 	const maxBytes = 1 << 20
 	for len(rows) > 0 {
 		args := make([]any, 0, 19*min(len(rows), maxRows))

@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	signozerrors "github.com/SigNoz/signoz/pkg/errors"
 	"github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/pdata/plog"
@@ -122,7 +123,7 @@ func TestOTLPInvalidDataDoesNotBecomeRetryable(t *testing.T) {
 
 func TestInvalidConnectionOutsideBeginRemainsAmbiguous(t *testing.T) {
 	w := httptest.NewRecorder()
-	writeStorageError(w, "insert traces", fmt.Errorf("commit: %w", mysql.ErrInvalidConn))
+	writeStorageError(w, "insert traces", signozerrors.WrapInternalf(mysql.ErrInvalidConn, signozerrors.CodeInternal, "commit"))
 	require.Equal(t, 500, w.Code)
 	require.Empty(t, w.Header().Get("Retry-After"))
 }

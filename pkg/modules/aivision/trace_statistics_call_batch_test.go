@@ -11,9 +11,7 @@ import (
 
 func callStatisticsRow(observation string) []any {
 	row := make([]any, 0, 19)
-	for _, value := range []any{"org", "space", "trace", observation, "GENERATION", int64(1), "m", "p", false} {
-		row = append(row, value)
-	}
+	row = append(row, "org", "space", "trace", observation, "GENERATION", int64(1), "m", "p", false)
 	for i := 0; i < 6; i++ {
 		row = append(row, int64(1))
 	}
