@@ -323,6 +323,9 @@ func (h *handler) ReadModel(w http.ResponseWriter, r *http.Request) {
 					p.PricingInventory = pricingObservations
 				}
 			}
+			if r.Header.Get("X-AIVision-Pricing-Context") == "1" {
+				p.PricingContext = true
+			}
 			if action == "metrics-window" {
 				result, err = h.backend.traceMetricsWindow(ctx, org, p, raw)
 			} else {

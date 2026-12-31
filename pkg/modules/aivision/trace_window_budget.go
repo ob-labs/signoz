@@ -10,6 +10,7 @@ import (
 
 const traceWindowEnvelopeReserve = 16 * 1024
 const traceWindowEntryReserve = 512
+const traceWindowContextGroupReserve = 32
 
 var errTraceWindowPayloadBudget = errors.New("complete recovery window exceeds response byte budget; narrow the time range")
 
@@ -49,6 +50,11 @@ func (b *traceWindowWireBudget) addRawGroup(traceID string) error {
 	// Count the escaped ID explicitly, including IDs outside the usual hex
 	// shape. Sixty-four bytes cover {"traceId":...,"spans":[]} and its comma.
 	return b.addBytes(len(encoded) + 64)
+}
+
+func (b *traceWindowWireBudget) addContextGroup() error {
+	// Thirty-two bytes cover ,"contextSpans":[] added to a raw Trace group.
+	return b.addBytes(traceWindowContextGroupReserve)
 }
 
 func traceWindowResponse(meta map[string]any, rows, details []map[string]any) map[string]any {

@@ -57,7 +57,7 @@ func (h *handler) traceWindowParams(r *http.Request) (nativeListParams, bool, er
 	return p, raw == "true", nil
 }
 
-func traceWindowScope(org string, p nativeListParams, alias string) (string, []any, error) {
+func traceWindowPhysicalScope(org string, p nativeListParams, alias string) (string, []any, error) {
 	if _, _, err := nativeTraceWhere(org, nativeListParams{From: p.From, To: p.To, SpaceID: p.SpaceID, User: p.User, AgentProduct: p.AgentProduct}); err != nil {
 		return "", nil, err
 	}
@@ -71,17 +71,21 @@ func traceWindowScope(org string, p nativeListParams, alias string) (string, []a
 		columns = append(columns, "agent_product")
 		values = append(values, p.AgentProduct)
 	}
-	clauses := []string{}
-	for _, column := range columns {
+	clauses := make([]string, 0, len(columns))
+	expanded := make([]any, 0, len(values)*2)
+	for i, column := range columns {
 		clauses = append(clauses, alias+column+"=? AND BINARY "+alias+column+"=BINARY ?")
+		expanded = append(expanded, values[i], values[i])
 	}
-	clauses = append(clauses, alias+"timestamp>=?", alias+"timestamp<?")
-	expanded := make([]any, 0, len(values)*2+2)
-	for _, value := range values {
-		expanded = append(expanded, value, value)
+	return strings.Join(clauses, " AND "), expanded, nil
+}
+
+func traceWindowScope(org string, p nativeListParams, alias string) (string, []any, error) {
+	scope, values, err := traceWindowPhysicalScope(org, p, alias)
+	if err != nil {
+		return "", nil, err
 	}
-	values = append(expanded, p.From*1000000, p.To*1000000)
-	return strings.Join(clauses, " AND "), values, nil
+	return scope + " AND " + alias + "timestamp>=? AND " + alias + "timestamp<?", append(values, p.From*1000000, p.To*1000000), nil
 }
 
 // This predicate deliberately checks current physical scope, previous canonical
@@ -145,7 +149,7 @@ func (s *oceanBaseStore) traceWindowRepresentation(ctx context.Context, org stri
 				}
 				return result, nil
 			}
-			if !errors.Is(err, errPricingFallback) && !errors.Is(err, errTraceWindowPayloadBudget) {
+			if !errors.Is(err, errPricingFallback) && (p.PricingContext || !errors.Is(err, errTraceWindowPayloadBudget)) {
 				return nil, err
 			}
 		}
@@ -301,16 +305,30 @@ func (s *oceanBaseStore) traceWindowRepresentation(ctx context.Context, org stri
 		}
 	}
 
-	details, rawSpanCount, err := s.readWindowRaw(ctx, tx, rawScope, rawArgs, wireBudget)
+	loadRaw := func() ([]map[string]any, int64, int64, error) {
+		details, rawSpanCount, err := s.readWindowRaw(ctx, tx, rawScope, rawArgs, wireBudget)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		if int64(len(details))+cleanCount != traceCount || rawSpanCount+selectedSpanCount != spanCount {
+			return nil, 0, 0, fmt.Errorf("incomplete canonical recovery window")
+		}
+		var contextSpanCount int64
+		if p.PricingContext && len(details) > 0 {
+			contextSpanCount, err = s.attachPricingContext(ctx, tx, org, p, details, spanCount, payloadBytes, wireBudget)
+			if err != nil {
+				return nil, 0, 0, err
+			}
+		}
+		return details, rawSpanCount, contextSpanCount, nil
+	}
+	details, rawSpanCount, contextSpanCount, err := loadRaw()
 	if errors.Is(err, errTraceWindowPayloadBudget) && useProjection {
 		resetToRaw()
-		details, rawSpanCount, err = s.readWindowRaw(ctx, tx, rawScope, rawArgs, wireBudget)
+		details, rawSpanCount, contextSpanCount, err = loadRaw()
 	}
 	if err != nil {
 		return nil, err
-	}
-	if int64(len(details))+cleanCount != traceCount || rawSpanCount+selectedSpanCount != spanCount {
-		return nil, fmt.Errorf("incomplete canonical recovery window")
 	}
 	meta := map[string]any{"from": p.From, "to": p.To, "space_id": p.SpaceID, "user": p.User, "agent_product": p.AgentProduct, "agent_uuid": p.AgentUUID, "projection_context": p.ProjectionContext, "raw": !useProjection, "traceCount": traceCount, "spanCount": spanCount, "rawSpanCount": rawSpanCount, "projectedTraceCount": cleanCount, "rawTraceCount": len(details), "omittedAgentTraceCount": cleanCount - int64(len(canonical))}
 	// Only external hydration of trusted summaries needs an epoch proof. Raw
@@ -323,6 +341,10 @@ func (s *oceanBaseStore) traceWindowRepresentation(ctx context.Context, org stri
 	}
 	if metricsOnly {
 		meta["representation"] = "metrics-v1"
+	}
+	if p.PricingContext {
+		meta["pricingContext"] = pricingContextVersion
+		meta["contextSpanCount"] = contextSpanCount
 	}
 	if recoveryReason != "" {
 		meta["recoveryReason"] = recoveryReason

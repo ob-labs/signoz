@@ -348,3 +348,557 @@ func checkPricingReceiptLayouts(t *testing.T, store *oceanBaseStore, org, prefix
 		require.Empty(t, expectedRaw)
 	})
 }
+
+func TestPricingContextCrossBoundaryWindows(t *testing.T) {
+	dsn := os.Getenv("SIGNOZ_TEST_OCEANBASE_DSN")
+	if dsn == "" {
+		t.Skip("requires an isolated SQL database")
+	}
+	ctx := context.Background()
+	db, err := sql.Open("mysql", dsn)
+	require.NoError(t, err)
+	defer db.Close()
+	prefix := "pctx_" + strings.ReplaceAll(valuer.GenerateUUID().StringValue(), "-", "")[:12]
+	org := valuer.GenerateUUID().StringValue()
+	space := valuer.GenerateUUID().StringValue()
+	cfg := config{TablePrefix: prefix, Enabled: true, QueryTimeout: 45 * time.Second, MaxQueryRange: 31 * 24 * time.Hour, MaxLimit: 500}
+	store := &oceanBaseStore{db: db, cfg: cfg}
+	logger := slog.New(slog.DiscardHandler)
+	require.NoError(t, ingest.AddToRouter(mux.NewRouter(), ingest.Config{DSN: dsn, TablePrefix: prefix, OrgID: org, InternalKey: "isolated-pricing-context-test"}, logger))
+	defer func() {
+		rows, err := db.Query("SELECT table_name FROM information_schema.tables WHERE table_schema=DATABASE() AND LEFT(table_name,?)=?", len(prefix)+1, prefix+"_")
+		require.NoError(t, err)
+		var tables []string
+		for rows.Next() {
+			var table string
+			require.NoError(t, rows.Scan(&table))
+			tables = append(tables, table)
+		}
+		require.NoError(t, rows.Err())
+		require.NoError(t, rows.Close())
+		for _, table := range tables {
+			_, err = db.Exec("DROP TABLE `" + table + "`")
+			require.NoError(t, err)
+		}
+	}()
+
+	tBoundary := time.Date(2026, 11, 10, 12, 0, 0, 0, time.UTC)
+	uBoundary := tBoundary.Add(10 * time.Second)
+	f := tracePageIntegrationFixture{db: db, table: store.tracesTable(), org: org, start: tBoundary}
+
+	// Trace A: billable parent P at T - 1ms (with heavy IO), billable child C at T.
+	traceA := fmt.Sprintf("%032x", 1)
+	spanP := tracePageIntegrationSpan{
+		scope: space, traceID: traceA, spanID: "1111111111111111", start: tBoundary.Add(-time.Millisecond).UnixNano(), end: tBoundary.UnixNano(),
+		resource: map[string]any{"aivision.space.id": space, "aivision.agent.id": "agent", "aivision.agent.product": "langfuse", "host.name": "strip-host"},
+		attributes: map[string]any{
+			"langfuse.observation.type": "GENERATION",
+			"gen_ai.provider.name":      "openai",
+			"gen_ai.request.model":      "gpt-4.1",
+			"gen_ai.usage.total_cost":   "0.01",
+			"gen_ai.input.messages":     strings.Repeat("large-parent-prompt-", 2048),
+		},
+	}
+	spanC := tracePageIntegrationSpan{
+		scope: space, traceID: traceA, spanID: "2222222222222222", parent: spanP.spanID, start: tBoundary.UnixNano(), end: tBoundary.Add(time.Millisecond).UnixNano(),
+		resource: map[string]any{"aivision.space.id": space, "aivision.agent.id": "agent", "aivision.agent.product": "langfuse"},
+		attributes: map[string]any{
+			"langfuse.observation.type": "GENERATION",
+			"gen_ai.provider.name":      "openai",
+			"gen_ai.request.model":      "gpt-4.1",
+			"gen_ai.usage.total_cost":   "0.01",
+		},
+	}
+	// Trace B: independent billable call reusing the exact same span ID as C at T + 1ms.
+	traceB := fmt.Sprintf("%032x", 2)
+	spanB := tracePageIntegrationSpan{
+		scope: space, traceID: traceB, spanID: spanC.spanID, start: tBoundary.Add(time.Millisecond).UnixNano(), end: tBoundary.Add(2 * time.Millisecond).UnixNano(),
+		resource: map[string]any{"aivision.space.id": space, "aivision.agent.id": "agent", "aivision.agent.product": "langfuse"},
+		attributes: map[string]any{
+			"langfuse.observation.type": "GENERATION",
+			"gen_ai.provider.name":      "openai",
+			"gen_ai.request.model":      "gpt-4.1",
+			"gen_ai.usage.total_cost":   "0.01",
+		},
+	}
+	// Trace C: call strictly at exclusive upper bound U.
+	traceC := fmt.Sprintf("%032x", 3)
+	spanU := tracePageIntegrationSpan{
+		scope: space, traceID: traceC, spanID: "3333333333333333", start: uBoundary.UnixNano(), end: uBoundary.Add(time.Millisecond).UnixNano(),
+		resource: map[string]any{"aivision.space.id": space, "aivision.agent.id": "agent", "aivision.agent.product": "langfuse"},
+		attributes: map[string]any{
+			"langfuse.observation.type": "GENERATION",
+			"gen_ai.provider.name":      "openai",
+			"gen_ai.request.model":      "gpt-4.1",
+			"gen_ai.usage.total_cost":   "0.01",
+		},
+	}
+	f.insert(t, []tracePageIntegrationSpan{spanP, spanC, spanB, spanU})
+	_, err = db.Exec("UPDATE "+store.tracesTable()+" SET agent_product='langfuse' WHERE org_id=? AND space_id=?", org, space)
+	require.NoError(t, err)
+	_, err = store.backfillTraceSources(ctx, org, space, 100)
+	require.NoError(t, err)
+
+	ctxHash := strings.Repeat("b", 64)
+	checkAllWindows := func(t *testing.T, label string, projected bool) {
+		scopes := []struct {
+			name    string
+			product string
+			agent   string
+			mode    pricingWindowMode
+		}{
+			{"space", "", "", pricingDisabled},
+			{"product_langfuse", "langfuse", "", pricingDisabled},
+			{"agent_mixed", "langfuse", "agent", pricingMixed},
+			{"agent_observations", "langfuse", "agent", pricingObservations},
+		}
+		for _, sc := range scopes {
+			t.Run(label+"/"+sc.name, func(t *testing.T) {
+				// [T - 1s, T): Trace A crosses upper bound (max_timestamp=T) so it stays raw/residual with context C.
+				p1 := nativeListParams{From: tBoundary.Add(-time.Second).UnixMilli(), To: tBoundary.UnixMilli(), SpaceID: space, User: "subject", AgentProduct: sc.product, AgentUUID: sc.agent, ProjectionContext: ctxHash, PricingInventory: sc.mode, PricingContext: true}
+				r1, err := store.traceMetricsWindow(ctx, org, p1, false)
+				require.NoError(t, err)
+				m1 := r1.(map[string]any)
+				raw1 := m1["raw"].([]map[string]any)
+				require.Len(t, raw1, 1)
+				require.Equal(t, traceA, raw1[0]["traceId"])
+				require.Len(t, raw1[0]["spans"].([]map[string]any), 1)
+				ctx1 := raw1[0]["contextSpans"].([]map[string]any)
+				require.Len(t, ctx1, 1)
+				require.Equal(t, spanC.spanID, ctx1[0]["span_id"])
+				if sc.mode == pricingMixed {
+					require.Equal(t, mixedPricingInventoryContract, m1["contract"])
+					require.Equal(t, "v1", m1["pricingContext"])
+					require.EqualValues(t, 1, m1["contextSpanCount"])
+					require.EqualValues(t, 1, m1["traceCount"])
+					require.EqualValues(t, 1, m1["spanCount"])
+					projMeta := m1["projected"].(map[string]any)["meta"].(map[string]any)
+					require.EqualValues(t, 0, projMeta["traceCount"])
+					require.EqualValues(t, 0, projMeta["spanCount"])
+				} else {
+					meta1 := m1["meta"].(map[string]any)
+					require.Equal(t, traceMetricsWindowContract, m1["contract"])
+					require.Equal(t, "v1", meta1["pricingContext"])
+					require.EqualValues(t, 1, meta1["contextSpanCount"])
+					require.EqualValues(t, 0, meta1["projectedTraceCount"])
+					require.EqualValues(t, 1, meta1["rawTraceCount"])
+					require.EqualValues(t, 1, meta1["spanCount"])
+					require.EqualValues(t, 1, meta1["rawSpanCount"])
+					require.Empty(t, m1["rows"].([]map[string]any))
+				}
+
+				// [T, U): Trace A stays raw/residual with stripped context P; Trace B moves from raw -> projected after projection; Trace C excluded.
+				p2 := p1
+				p2.From = tBoundary.UnixMilli()
+				p2.To = uBoundary.UnixMilli()
+				r2, err := store.traceMetricsWindow(ctx, org, p2, false)
+				require.NoError(t, err)
+				m2 := r2.(map[string]any)
+				raw2 := m2["raw"].([]map[string]any)
+				if sc.mode == pricingMixed {
+					require.Equal(t, mixedPricingInventoryContract, m2["contract"])
+					require.Equal(t, "v1", m2["pricingContext"])
+					require.EqualValues(t, 1, m2["contextSpanCount"])
+					require.EqualValues(t, 2, m2["traceCount"])
+					require.EqualValues(t, 2, m2["spanCount"])
+					proj2 := m2["projected"].(map[string]any)
+					projMeta2 := proj2["meta"].(map[string]any)
+					if projected {
+						require.EqualValues(t, 1, projMeta2["traceCount"])
+						require.EqualValues(t, 1, projMeta2["spanCount"])
+						require.EqualValues(t, 1, projMeta2["billableCalls"])
+						require.Equal(t, []pricingGroup{{Provider: "openai", Model: "gpt-4.1", Values: map[string]string{"billableCalls": "1", "knownCostCalls": "1", "reportedCalls": "1", "knownSubtotal": "10000000000"}}}, proj2["groups"])
+						require.Len(t, raw2, 1)
+						require.Equal(t, traceA, raw2[0]["traceId"])
+					} else {
+						require.EqualValues(t, 0, projMeta2["traceCount"])
+						require.EqualValues(t, 0, projMeta2["spanCount"])
+						require.Len(t, raw2, 2)
+					}
+				} else {
+					meta2 := m2["meta"].(map[string]any)
+					rows2 := m2["rows"].([]map[string]any)
+					require.Equal(t, traceMetricsWindowContract, m2["contract"])
+					require.Equal(t, "v1", meta2["pricingContext"])
+					require.EqualValues(t, 1, meta2["contextSpanCount"])
+					require.EqualValues(t, 2, meta2["spanCount"])
+					if projected {
+						require.Equal(t, false, meta2["raw"])
+						require.EqualValues(t, 1, meta2["projectedTraceCount"])
+						require.EqualValues(t, 1, meta2["rawTraceCount"])
+						require.EqualValues(t, 1, meta2["rawSpanCount"])
+						require.Len(t, rows2, 1)
+						require.Equal(t, traceB, rows2[0]["trace_id"])
+						require.Len(t, raw2, 1)
+						require.Equal(t, traceA, raw2[0]["traceId"])
+					} else {
+						require.EqualValues(t, 0, meta2["projectedTraceCount"])
+						require.EqualValues(t, 2, meta2["rawTraceCount"])
+						require.EqualValues(t, 2, meta2["rawSpanCount"])
+						require.Empty(t, rows2)
+						require.Len(t, raw2, 2)
+					}
+				}
+				var foundA bool
+				for _, detail := range raw2 {
+					require.NotEqual(t, traceC, detail["traceId"])
+					if detail["traceId"] == traceA {
+						foundA = true
+						ctx2 := detail["contextSpans"].([]map[string]any)
+						require.Len(t, ctx2, 1)
+						require.Equal(t, spanP.spanID, ctx2[0]["span_id"])
+						require.NotContains(t, ctx2[0]["attributes"].(map[string]any), "gen_ai.input.messages")
+						require.NotContains(t, ctx2[0]["resource_attributes"].(map[string]any), "host.name")
+					}
+					if detail["traceId"] == traceB {
+						require.False(t, projected, "projected traceB must not fall back to raw on [T, U)")
+						emptyCtx, ok := detail["contextSpans"].([]map[string]any)
+						require.True(t, ok)
+						require.NotNil(t, emptyCtx)
+						require.Empty(t, emptyCtx)
+					}
+				}
+				require.True(t, foundA)
+
+				// Ordinary caller without PricingContext gets no context metadata or spans.
+				p2Plain := p2
+				p2Plain.PricingContext = false
+				plain, err := store.traceMetricsWindow(ctx, org, p2Plain, false)
+				require.NoError(t, err)
+				plainMap := plain.(map[string]any)
+				require.NotContains(t, plainMap, "pricingContext")
+				if meta, ok := plainMap["meta"].(map[string]any); ok {
+					require.NotContains(t, meta, "pricingContext")
+				}
+				for _, detail := range plainMap["raw"].([]map[string]any) {
+					require.NotContains(t, detail, "contextSpans")
+				}
+
+				// [T - 1s, U): both Trace A and Trace B fit inside window; Trace C excluded; zero context spans.
+				p3 := p1
+				p3.From = tBoundary.Add(-time.Second).UnixMilli()
+				p3.To = uBoundary.UnixMilli()
+				r3, err := store.traceMetricsWindow(ctx, org, p3, false)
+				require.NoError(t, err)
+				m3 := r3.(map[string]any)
+				if sc.mode == pricingMixed {
+					if projected {
+						require.Equal(t, pricingInventoryContract, m3["contract"])
+						meta3 := m3["meta"].(map[string]any)
+						require.Equal(t, "v1", meta3["pricingContext"])
+						require.EqualValues(t, 0, meta3["contextSpanCount"])
+						require.EqualValues(t, 2, meta3["traceCount"])
+						require.EqualValues(t, 3, meta3["spanCount"])
+						require.EqualValues(t, 3, meta3["billableCalls"])
+					} else {
+						require.Equal(t, mixedPricingInventoryContract, m3["contract"])
+						require.Equal(t, "v1", m3["pricingContext"])
+						require.EqualValues(t, 0, m3["contextSpanCount"])
+						require.EqualValues(t, 2, m3["traceCount"])
+						require.EqualValues(t, 3, m3["spanCount"])
+						raw3 := m3["raw"].([]map[string]any)
+						require.Len(t, raw3, 2)
+						for _, detail := range raw3 {
+							emptyCtx, ok := detail["contextSpans"].([]map[string]any)
+							require.True(t, ok)
+							require.NotNil(t, emptyCtx)
+							require.Empty(t, emptyCtx)
+						}
+					}
+				} else {
+					meta3 := m3["meta"].(map[string]any)
+					require.Equal(t, traceMetricsWindowContract, m3["contract"])
+					require.Equal(t, "v1", meta3["pricingContext"])
+					require.EqualValues(t, 0, meta3["contextSpanCount"])
+					require.EqualValues(t, 3, meta3["spanCount"])
+					if projected {
+						require.Equal(t, false, meta3["raw"])
+						require.EqualValues(t, 2, meta3["projectedTraceCount"])
+						require.EqualValues(t, 0, meta3["rawTraceCount"])
+						require.EqualValues(t, 0, meta3["rawSpanCount"])
+						require.Len(t, m3["rows"].([]map[string]any), 2)
+						require.Empty(t, m3["raw"].([]map[string]any))
+					} else {
+						require.EqualValues(t, 0, meta3["projectedTraceCount"])
+						require.EqualValues(t, 2, meta3["rawTraceCount"])
+						require.EqualValues(t, 3, meta3["rawSpanCount"])
+						require.Empty(t, m3["rows"].([]map[string]any))
+						raw3 := m3["raw"].([]map[string]any)
+						require.Len(t, raw3, 2)
+						for _, detail := range raw3 {
+							emptyCtx, ok := detail["contextSpans"].([]map[string]any)
+							require.True(t, ok)
+							require.NotNil(t, emptyCtx)
+							require.Empty(t, emptyCtx)
+						}
+					}
+				}
+
+				// [T + 1ms, U): only Trace B is in-window; zero context spans.
+				p4 := p1
+				p4.From = tBoundary.Add(time.Millisecond).UnixMilli()
+				p4.To = uBoundary.UnixMilli()
+				r4, err := store.traceMetricsWindow(ctx, org, p4, false)
+				require.NoError(t, err)
+				m4 := r4.(map[string]any)
+				if sc.mode == pricingMixed {
+					if projected {
+						require.Equal(t, pricingInventoryContract, m4["contract"])
+						meta4 := m4["meta"].(map[string]any)
+						require.Equal(t, "v1", meta4["pricingContext"])
+						require.EqualValues(t, 0, meta4["contextSpanCount"])
+						require.EqualValues(t, 1, meta4["traceCount"])
+						require.EqualValues(t, 1, meta4["spanCount"])
+						require.EqualValues(t, 1, meta4["billableCalls"])
+					} else {
+						require.Equal(t, mixedPricingInventoryContract, m4["contract"])
+						require.Equal(t, "v1", m4["pricingContext"])
+						require.EqualValues(t, 0, m4["contextSpanCount"])
+						require.EqualValues(t, 1, m4["traceCount"])
+						require.EqualValues(t, 1, m4["spanCount"])
+						raw4 := m4["raw"].([]map[string]any)
+						require.Len(t, raw4, 1)
+						emptyCtx, ok := raw4[0]["contextSpans"].([]map[string]any)
+						require.True(t, ok)
+						require.NotNil(t, emptyCtx)
+						require.Empty(t, emptyCtx)
+					}
+				} else {
+					meta4 := m4["meta"].(map[string]any)
+					require.Equal(t, traceMetricsWindowContract, m4["contract"])
+					require.Equal(t, "v1", meta4["pricingContext"])
+					require.EqualValues(t, 0, meta4["contextSpanCount"])
+					require.EqualValues(t, 1, meta4["spanCount"])
+					if projected {
+						require.Equal(t, false, meta4["raw"])
+						require.EqualValues(t, 1, meta4["projectedTraceCount"])
+						require.EqualValues(t, 0, meta4["rawTraceCount"])
+						require.EqualValues(t, 0, meta4["rawSpanCount"])
+						rows4 := m4["rows"].([]map[string]any)
+						require.Len(t, rows4, 1)
+						require.Equal(t, traceB, rows4[0]["trace_id"])
+						require.Empty(t, m4["raw"].([]map[string]any))
+					} else {
+						require.EqualValues(t, 0, meta4["projectedTraceCount"])
+						require.EqualValues(t, 1, meta4["rawTraceCount"])
+						require.EqualValues(t, 1, meta4["rawSpanCount"])
+						require.Empty(t, m4["rows"].([]map[string]any))
+						raw4 := m4["raw"].([]map[string]any)
+						require.Len(t, raw4, 1)
+						require.Equal(t, traceB, raw4[0]["traceId"])
+						emptyCtx, ok := raw4[0]["contextSpans"].([]map[string]any)
+						require.True(t, ok)
+						require.NotNil(t, emptyCtx)
+						require.Empty(t, emptyCtx)
+					}
+				}
+			})
+		}
+	}
+
+	checkAllWindows(t, "before_projection", false)
+
+	// Publish clean projections for Trace A and Trace B (simulating maintain_trace_read_model).
+	generation := integrationProjectionGeneration(t, db, prefix)
+	for _, spec := range []struct {
+		id     string
+		start  int64
+		nodes  int64
+		groups []pricingGroup
+		calls  int
+	}{
+		{traceA, spanP.start, 2, []pricingGroup{{Provider: "openai", Model: "gpt-4.1", Values: map[string]string{"billableCalls": "2", "knownCostCalls": "2", "reportedCalls": "2", "overlap": "1"}}}, 2},
+		{traceB, spanB.start, 1, []pricingGroup{{Provider: "openai", Model: "gpt-4.1", Values: map[string]string{"billableCalls": "1", "knownCostCalls": "1", "reportedCalls": "1", "knownSubtotal": "10000000000"}}}, 1},
+	} {
+		rowJSON, err := json.Marshal(map[string]any{
+			"trace_id":             spec.id,
+			"start_time_unix_nano": fmt.Sprint(spec.start),
+			"_statistics":          map[string]any{"_pricingInventoryV1": spec.groups},
+			"_pricingInventoryV1":  true,
+			"usage":                map[string]any{"costCoverage": map[string]int{"billableCalls": spec.calls}},
+		})
+		require.NoError(t, err)
+		proj := traceProjection{
+			MaintenanceGeneration: generation, ProjectionContext: ctxHash,
+			SpaceID: space, TraceID: spec.id, SourceRevision: 1, SemanticsVersion: 1,
+			AgentUUID: "agent", AgentProduct: "langfuse", UserID: "subject",
+			Period: spec.start / 1e6, NodeCount: spec.nodes, Row: rowJSON, Preview: validProjection().Preview,
+		}
+		res, err := store.publishTraceProjection(ctx, org, proj)
+		require.NoError(t, err)
+		require.Equal(t, true, res.(map[string]any)["published"])
+	}
+
+	checkAllWindows(t, "after_projection", true)
+
+	// Control (a): non-billable parent (TOOL) at T - 1ms with billable child at T
+	// arrives in contextSpans with non-billable attributes preserved and tool args stripped.
+	t.Run("control_non_billable_parent", func(t *testing.T) {
+		ctrlSpace := valuer.GenerateUUID().StringValue()
+		traceTool := fmt.Sprintf("%032x", 101)
+		traceIndep := fmt.Sprintf("%032x", 102)
+		toolParent := tracePageIntegrationSpan{
+			scope: ctrlSpace, traceID: traceTool, spanID: "4444444444444444",
+			start: tBoundary.Add(-time.Millisecond).UnixNano(), end: tBoundary.UnixNano(),
+			resource: map[string]any{"aivision.space.id": ctrlSpace, "aivision.agent.id": "agent", "aivision.agent.product": "langfuse"},
+			attributes: map[string]any{
+				"langfuse.observation.type":  "TOOL",
+				"gen_ai.operation.name":      "execute_tool",
+				"gen_ai.tool.call.arguments": strings.Repeat("tool-args-", 1024),
+			},
+		}
+		genChild := tracePageIntegrationSpan{
+			scope: ctrlSpace, traceID: traceTool, spanID: "5555555555555555", parent: toolParent.spanID,
+			start: tBoundary.UnixNano(), end: tBoundary.Add(time.Millisecond).UnixNano(),
+			resource: map[string]any{"aivision.space.id": ctrlSpace, "aivision.agent.id": "agent", "aivision.agent.product": "langfuse"},
+			attributes: map[string]any{
+				"langfuse.observation.type": "GENERATION",
+				"gen_ai.provider.name":      "openai",
+				"gen_ai.request.model":      "gpt-4.1",
+				"gen_ai.usage.total_cost":   "0.01",
+			},
+		}
+		indepCall := tracePageIntegrationSpan{
+			scope: ctrlSpace, traceID: traceIndep, spanID: "6666666666666666",
+			start: tBoundary.Add(time.Millisecond).UnixNano(), end: tBoundary.Add(2 * time.Millisecond).UnixNano(),
+			resource: map[string]any{"aivision.space.id": ctrlSpace, "aivision.agent.id": "agent", "aivision.agent.product": "langfuse"},
+			attributes: map[string]any{
+				"langfuse.observation.type": "GENERATION",
+				"gen_ai.provider.name":      "openai",
+				"gen_ai.request.model":      "gpt-4.1",
+				"gen_ai.usage.total_cost":   "0.01",
+			},
+		}
+		f.insert(t, []tracePageIntegrationSpan{toolParent, genChild, indepCall})
+		_, err := db.Exec("UPDATE "+store.tracesTable()+" SET agent_product='langfuse' WHERE org_id=? AND space_id=?", org, ctrlSpace)
+		require.NoError(t, err)
+		_, err = store.backfillTraceSources(ctx, org, ctrlSpace, 100)
+		require.NoError(t, err)
+
+		for _, sc := range []struct {
+			name, product, agent string
+			mode                 pricingWindowMode
+		}{
+			{"space", "", "", pricingDisabled},
+			{"product_langfuse", "langfuse", "", pricingDisabled},
+			{"agent_mixed", "langfuse", "agent", pricingMixed},
+		} {
+			t.Run(sc.name, func(t *testing.T) {
+				p := nativeListParams{From: tBoundary.UnixMilli(), To: uBoundary.UnixMilli(), SpaceID: ctrlSpace, User: "subject", AgentProduct: sc.product, AgentUUID: sc.agent, ProjectionContext: ctxHash, PricingInventory: sc.mode, PricingContext: true}
+				res, err := store.traceMetricsWindow(ctx, org, p, false)
+				require.NoError(t, err)
+				body := res.(map[string]any)
+				raw := body["raw"].([]map[string]any)
+				require.Len(t, raw, 2)
+				var foundTool bool
+				for _, detail := range raw {
+					if detail["traceId"] == traceTool {
+						foundTool = true
+						ctxSpans := detail["contextSpans"].([]map[string]any)
+						require.Len(t, ctxSpans, 1)
+						require.Equal(t, toolParent.spanID, ctxSpans[0]["span_id"])
+						attrs := ctxSpans[0]["attributes"].(map[string]any)
+						require.Equal(t, "TOOL", attrs["langfuse.observation.type"])
+						require.Equal(t, "execute_tool", attrs["gen_ai.operation.name"])
+						require.NotContains(t, attrs, "gen_ai.tool.call.arguments")
+					} else if detail["traceId"] == traceIndep {
+						emptyCtx, ok := detail["contextSpans"].([]map[string]any)
+						require.True(t, ok)
+						require.NotNil(t, emptyCtx)
+						require.Empty(t, emptyCtx)
+					}
+				}
+				require.True(t, foundTool)
+			})
+		}
+	})
+
+	// Control (b): billable grandparent (GENERATION at T - 2ms) -> non-billable tool
+	// wrapper (TOOL at T - 1ms) -> billable child (GENERATION at T) loads both
+	// out-of-window ancestors in contextSpans with allowlisted attributes preserved.
+	t.Run("control_billable_grandparent_through_tool_wrapper", func(t *testing.T) {
+		ctrlSpace := valuer.GenerateUUID().StringValue()
+		traceGrand := fmt.Sprintf("%032x", 201)
+		gp := tracePageIntegrationSpan{
+			scope: ctrlSpace, traceID: traceGrand, spanID: "7777777777777777",
+			start: tBoundary.Add(-2 * time.Millisecond).UnixNano(), end: tBoundary.UnixNano(),
+			resource: map[string]any{"aivision.space.id": ctrlSpace, "aivision.agent.id": "agent", "aivision.agent.product": "langfuse"},
+			attributes: map[string]any{
+				"langfuse.observation.type": "GENERATION",
+				"gen_ai.request.model":      "gpt-4.1",
+				"gen_ai.input.messages":     strings.Repeat("gp-prompt-", 1024),
+			},
+		}
+		wrapper := tracePageIntegrationSpan{
+			scope: ctrlSpace, traceID: traceGrand, spanID: "8888888888888888", parent: gp.spanID,
+			start: tBoundary.Add(-time.Millisecond).UnixNano(), end: tBoundary.UnixNano(),
+			resource: map[string]any{"aivision.space.id": ctrlSpace, "aivision.agent.id": "agent", "aivision.agent.product": "langfuse"},
+			attributes: map[string]any{
+				"langfuse.observation.type": "TOOL",
+				"gen_ai.operation.name":     "execute_tool",
+				"gen_ai.tool.call.result":   strings.Repeat("tool-result-", 1024),
+			},
+		}
+		child := tracePageIntegrationSpan{
+			scope: ctrlSpace, traceID: traceGrand, spanID: "9999999999999999", parent: wrapper.spanID,
+			start: tBoundary.UnixNano(), end: tBoundary.Add(time.Millisecond).UnixNano(),
+			resource: map[string]any{"aivision.space.id": ctrlSpace, "aivision.agent.id": "agent", "aivision.agent.product": "langfuse"},
+			attributes: map[string]any{
+				"langfuse.observation.type": "GENERATION",
+				"gen_ai.provider.name":      "openai",
+				"gen_ai.request.model":      "gpt-4.1",
+				"gen_ai.usage.total_cost":   "0.01",
+			},
+		}
+		f.insert(t, []tracePageIntegrationSpan{gp, wrapper, child})
+		_, err := db.Exec("UPDATE "+store.tracesTable()+" SET agent_product='langfuse' WHERE org_id=? AND space_id=?", org, ctrlSpace)
+		require.NoError(t, err)
+		_, err = store.backfillTraceSources(ctx, org, ctrlSpace, 100)
+		require.NoError(t, err)
+
+		for _, sc := range []struct {
+			name, product, agent string
+			mode                 pricingWindowMode
+		}{
+			{"space", "", "", pricingDisabled},
+			{"product_langfuse", "langfuse", "", pricingDisabled},
+			{"agent_mixed", "langfuse", "agent", pricingMixed},
+		} {
+			t.Run(sc.name, func(t *testing.T) {
+				p := nativeListParams{From: tBoundary.UnixMilli(), To: uBoundary.UnixMilli(), SpaceID: ctrlSpace, User: "subject", AgentProduct: sc.product, AgentUUID: sc.agent, ProjectionContext: ctxHash, PricingInventory: sc.mode, PricingContext: true}
+				res, err := store.traceMetricsWindow(ctx, org, p, false)
+				require.NoError(t, err)
+				body := res.(map[string]any)
+				raw := body["raw"].([]map[string]any)
+				require.Len(t, raw, 1)
+				require.Equal(t, traceGrand, raw[0]["traceId"])
+				require.Len(t, raw[0]["spans"].([]map[string]any), 1)
+				ctxSpans := raw[0]["contextSpans"].([]map[string]any)
+				require.Len(t, ctxSpans, 2)
+				// Ordered by timestamp: grandparent (T-2ms), then tool wrapper (T-1ms).
+				require.Equal(t, gp.spanID, ctxSpans[0]["span_id"])
+				require.Equal(t, "", ctxSpans[0]["parent_span_id"])
+				gpAttrs := ctxSpans[0]["attributes"].(map[string]any)
+				require.Equal(t, "GENERATION", gpAttrs["langfuse.observation.type"])
+				require.Equal(t, "gpt-4.1", gpAttrs["gen_ai.request.model"])
+				require.NotContains(t, gpAttrs, "gen_ai.input.messages")
+
+				require.Equal(t, wrapper.spanID, ctxSpans[1]["span_id"])
+				require.Equal(t, gp.spanID, ctxSpans[1]["parent_span_id"])
+				wrapperAttrs := ctxSpans[1]["attributes"].(map[string]any)
+				require.Equal(t, "TOOL", wrapperAttrs["langfuse.observation.type"])
+				require.Equal(t, "execute_tool", wrapperAttrs["gen_ai.operation.name"])
+				require.NotContains(t, wrapperAttrs, "gen_ai.tool.call.result")
+
+				if sc.mode == pricingMixed {
+					require.EqualValues(t, 2, body["contextSpanCount"])
+					require.EqualValues(t, 1, body["spanCount"])
+				} else {
+					meta := body["meta"].(map[string]any)
+					require.EqualValues(t, 2, meta["contextSpanCount"])
+					require.EqualValues(t, 1, meta["spanCount"])
+				}
+			})
+		}
+	})
+}

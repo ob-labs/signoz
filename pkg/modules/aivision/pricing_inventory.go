@@ -140,10 +140,18 @@ func (s *oceanBaseStore) pricingInventory(ctx context.Context, tx *sql.Tx, org s
 		result = append(result, pricingGroup{key[0], key[1], values})
 	}
 	meta := map[string]any{"from": p.From, "to": p.To, "space_id": p.SpaceID, "user": p.User, "agent_product": p.AgentProduct, "agent_uuid": p.AgentUUID, "projection_context": p.ProjectionContext, "traceCount": traces - int64(len(residual)), "spanCount": spans - rawSpans, "billableCalls": calls}
+	if p.PricingContext {
+		meta["pricingContext"] = pricingContextVersion
+		meta["contextSpanCount"] = int64(0)
+	}
 	projected := map[string]any{"supported": true, "complete": true, "contract": pricingInventoryContract, "meta": meta, "groups": []pricingGroup{}}
 	response := projected
 	if len(residual) > 0 {
 		response = map[string]any{"supported": true, "complete": true, "contract": mixedPricingInventoryContract, "projected": projected, "raw": []map[string]any{}, "traceCount": traces, "spanCount": spans}
+		if p.PricingContext {
+			response["pricingContext"] = pricingContextVersion
+			response["contextSpanCount"] = int64(0)
+		}
 	}
 	if err := budget.validateEmptyResponse(response); err != nil {
 		return nil, err
@@ -188,6 +196,18 @@ func (s *oceanBaseStore) pricingInventory(ctx context.Context, tx *sql.Tx, org s
 		}
 		details = append(details, batch...)
 		ids = ids[n:]
+	}
+	if p.PricingContext {
+		contextSpanCount, err := s.attachPricingContext(ctx, tx, org, p, details, spans, rawBytes, budget)
+		if err != nil {
+			return nil, err
+		}
+		response["contextSpanCount"] = contextSpanCount
+		emptyProjected := map[string]any{"supported": true, "complete": true, "contract": pricingInventoryContract, "meta": meta, "groups": []pricingGroup{}}
+		emptyResponse := map[string]any{"supported": true, "complete": true, "contract": mixedPricingInventoryContract, "projected": emptyProjected, "raw": []map[string]any{}, "traceCount": traces, "spanCount": spans, "pricingContext": pricingContextVersion, "contextSpanCount": contextSpanCount}
+		if err := budget.validateEmptyResponse(emptyResponse); err != nil {
+			return nil, err
+		}
 	}
 	response["raw"] = details
 	return response, nil
