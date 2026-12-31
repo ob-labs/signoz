@@ -240,13 +240,15 @@ func logBodyText(value pcommon.Value) string {
 
 // Row contract copied verbatim from the gateway-side oceanbase exporter so
 // rows written by either path are column-identical during the cutover window.
-const spanInsertColumns = `(
+const spanColumnNames = `
  org_id, space_id, timestamp, trace_id, span_id, parent_span_id, trace_state, flags, span_name, span_kind,
  service_name, start_time_unix_nano, end_time_unix_nano, duration_nano,
  status_code, status_message, resource_schema_url, scope_schema_url,
  scope_name, scope_version, scope_attributes, resource_attributes,
  attributes, events, links, payload, run_id, session_id, user_id, agent_product, agent_name
-) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+`
+
+const spanInsertColumns = "(" + spanColumnNames + `) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
 
 const spanUpsert = ` ON DUPLICATE KEY UPDATE
  timestamp=VALUES(timestamp),

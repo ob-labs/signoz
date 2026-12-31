@@ -36,6 +36,9 @@ func newDeletionFixture(t *testing.T, dsn string, disableProjection bool) deleti
 func newScopedDeletionFixture(t *testing.T, dsn string, disableProjection bool, configuredOrg string) deletionFixture {
 	t.Helper()
 	t.Setenv("AIVISION_TRACE_DELETION_EPOCH", "fixture-v1")
+	if os.Getenv("AIVISION_DIAGNOSIS_STORAGE_KEY") == "" {
+		t.Setenv("AIVISION_DIAGNOSIS_STORAGE_KEY", "fixture-discovery")
+	}
 	t.Setenv("SIGNOZ_TRACE_DELETION_KEY", "fixture-control")
 	db, err := sql.Open("mysql", dsn)
 	require.NoError(t, err)
@@ -93,7 +96,7 @@ func (f deletionFixture) command(t *testing.T, op string, in traceDeletionInput,
 	return result
 }
 
-func (f deletionFixture) sendTraces(scope deletionAgent, id string, spanID int, refs []traceDeletionSource) *httptest.ResponseRecorder {
+func testTraceData(scope deletionAgent, id string, spanID int, refs []traceDeletionSource) ptrace.Traces {
 	traces := ptrace.NewTraces()
 	rs := traces.ResourceSpans().AppendEmpty()
 	rs.Resource().Attributes().PutStr(trustedOrgIDKey, scope.Org)
@@ -111,11 +114,42 @@ func (f deletionFixture) sendTraces(scope deletionAgent, id string, spanID int, 
 	span.SetStartTimestamp(pcommon.NewTimestampFromTime(time.Now().Add(-time.Second)))
 	span.SetEndTimestamp(pcommon.NewTimestampFromTime(time.Now()))
 	if refs != nil {
+		rs.Resource().Attributes().PutStr(diagnosisKeyID, "agentlens")
+		rs.Resource().Attributes().PutStr("service.name", "agentlens")
+		span.SetName("diagnosis_record")
+		a := span.Attributes()
+		a.PutStr("uuid", "test-result")
+		a.PutStr("job_uuid", "test-job")
+		a.PutStr("task_uuid", "test-task")
+		a.PutStr("target_type", "trace")
+		a.PutStr("target_id", refs[0].Trace)
+		a.PutInt("attempt", 0)
+		a.PutStr("record.body", "{}")
 		rs.Resource().Attributes().PutBool(traceDeletionEvidencePublisher, true)
 		value, _ := json.Marshal(refs)
 		span.Attributes().PutStr(traceDeletionSourceRefs, string(value))
 	}
-	return f.postOTLP("/v1/traces", traces)
+	return traces
+}
+
+func (f deletionFixture) sendTraces(scope deletionAgent, id string, spanID int, refs []traceDeletionSource) *httptest.ResponseRecorder {
+	return f.postOTLP("/v1/traces", testTraceData(scope, id, spanID, refs))
+}
+
+// Simulate the historical location of an artifact whose mixed trace survives
+// cutover. Its publisher now writes only to the result table.
+func (f deletionFixture) seedMixedEvidence(t *testing.T, projectionOff bool, emitter deletionAgent, artifact string, refs []traceDeletionSource) {
+	t.Helper()
+	ctx := context.Background()
+	data := testTraceData(emitter, artifact, 1, refs)
+	rows, err := buildSpanRows(data, emitter.Org)
+	require.NoError(t, err)
+	store := newTraceDeletionStore(f.db, f.prefix, emitter.Org)
+	ep := endpoint{cfg: Config{TablePrefix: f.prefix, OrgID: emitter.Org, ProjectionMaintenanceDisabled: projectionOff}, db: f.db, tracesTable: spansTable(f.prefix), traceDeletion: &store}
+	require.NoError(t, ep.insertBatch(ctx, ep.tracesTable, spanInsertColumns, spanUpsert, writeBatch{rows: rows}))
+	require.Equal(t, 200, f.postOTLP("/v1/traces", data).Code)
+	_, err = f.db.Exec("INSERT INTO "+tableName(f.prefix, "diagnosis_mixed")+" (org_id,space_id,trace_id,span_id) VALUES (?,?,?,?)", emitter.Org, emitter.Space, artifact, rows[0][4])
+	require.NoError(t, err)
 }
 
 func (f deletionFixture) postOTLP(path string, data any) *httptest.ResponseRecorder {
@@ -129,6 +163,7 @@ func (f deletionFixture) postOTLP(path string, data any) *httptest.ResponseRecor
 	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(internalKeyHeader, "fixture-ingest")
+	req.Header.Set(diagnosisModeHeader, diagnosisSplit)
 	resp := httptest.NewRecorder()
 	f.router.ServeHTTP(resp, req)
 	return resp
@@ -452,11 +487,14 @@ func TestTraceDeletionOceanBaseAndSeekDB(t *testing.T) {
 						require.Equal(t, 200, f.sendLog(a, trace, "a-log").Code)
 						sources := f.command(t, "resolve", traceDeletionInput{deletionAgent: a, TraceIDs: []string{trace}}, 200).Sources
 						require.Len(t, sources, 1)
-						require.Equal(t, 200, f.sendTraces(emitter, artifact, 1, sources).Code)
+						f.seedMixedEvidence(t, projectionOff, emitter, artifact, sources)
 						require.Equal(t, 1, f.count(t, "traces", artifact))
 						artifactIn := traceDeletionInput{deletionAgent: emitter, TraceIDs: []string{artifact}}
 						before := f.command(t, "resolve", artifactIn, 200).Sources
 						require.Len(t, before, 1)
+						direct := traceDeletionInput{deletionAgent: emitter, RequestID: "direct-mixed", ActorKey: "fixture-key", TraceIDs: []string{artifact}}
+						f.command(t, "begin", direct, 409)
+						require.Equal(t, 1, f.count(t, "diagnosis_outputs", artifact))
 						evidenceSpan := "0100000000000000"
 						_, err := StoreTraceMedia(context.Background(), f.db, f.prefix, emitter.Org, emitter.Space, emitter.Agent, artifact, evidenceSpan, "input", "application/pdf", []byte("%PDF-evidence"))
 						require.NoError(t, err)
@@ -508,7 +546,7 @@ func TestTraceDeletionOceanBaseAndSeekDB(t *testing.T) {
 						require.Equal(t, 200, f.sendTraces(a, source, 1, nil).Code)
 						refs := f.command(t, "resolve", traceDeletionInput{deletionAgent: a, TraceIDs: []string{source}}, 200).Sources
 						require.Len(t, refs, 1)
-						require.Equal(t, 200, f.sendTraces(emitter, artifact, 1, refs).Code)
+						f.seedMixedEvidence(t, projectionOff, emitter, artifact, refs)
 						require.Equal(t, 200, f.sendTraces(b, artifact, 2, nil).Code)
 						otherEmitter := deletionAgent{emitter.Org, emitter.Space, strings.ToUpper(emitter.Agent)}
 						otherSpace := deletionAgent{emitter.Org, strings.ToLower(emitter.Space), emitter.Agent}

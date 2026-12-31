@@ -90,6 +90,35 @@ type traceDeletionStore struct {
 	prefix        string
 	epoch         string
 	configuredOrg string
+	history       migrationHistory
+}
+
+// Only an offline migration can add locators. Live withdrawal may remove
+// them, so a negative probe stays valid until the next provider restart.
+// Never reuse it across restarts, even for the same installation ID.
+type migrationHistory uint8
+
+const (
+	checkAllHistory migrationHistory = iota // Also the safe default without a successful probe.
+	mixedHistoryOnly
+	noMigrationHistory
+)
+
+func (s *traceDeletionStore) probeMigrationHistory(ctx context.Context) error {
+	s.history = checkAllHistory
+	table := s.table("diagnosis_mixed")
+	var present, retired bool
+	err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM "+table+"), EXISTS(SELECT 1 FROM "+table+" WHERE span_id='')").Scan(&present, &retired)
+	if err != nil {
+		return err
+	}
+	if !retired {
+		s.history = mixedHistoryOnly
+		if !present {
+			s.history = noMigrationHistory
+		}
+	}
+	return nil
 }
 
 func newTraceDeletionStore(db *sql.DB, prefix, configuredOrg string) traceDeletionStore {
@@ -370,6 +399,24 @@ func (s traceDeletionStore) selectOwned(ctx context.Context, tx *sql.Tx, a delet
 			return nil, errTraceNotDeletable
 		}
 	}
+	// Directly removing a mixed trace must not leave its copied evidence
+	// behind. A source deletion already covering that evidence is safe.
+	locations, err := s.migratedLocations(ctx, tx, owned, false)
+	if err != nil {
+		return nil, err
+	}
+	if len(locations) != 0 {
+		linked, err := s.linkedTraceArtifacts(ctx, tx, result)
+		if err != nil {
+			return nil, err
+		}
+		for _, artifact := range linked {
+			delete(locations, artifact)
+		}
+		if len(locations) != 0 {
+			return nil, errTraceNotDeletable
+		}
+	}
 	if err = s.verifyStoredOwners(ctx, tx, owned, []string{a.Agent}); err != nil {
 		return nil, err
 	}
@@ -426,8 +473,25 @@ func (s traceDeletionStore) setCommandPhase(ctx context.Context, tx *sql.Tx, inp
 
 func (s traceDeletionStore) resolve(ctx context.Context, tx *sql.Tx, input traceDeletionInput) (traceDeletionResult, error) {
 	result := traceDeletionResult{Phase: "open", Sources: []traceDeletionSource{}}
+	var retired map[traceEvidenceArtifact]bool
+	if s.history == checkAllHistory {
+		keys := make([]traceSourceKey, len(input.TraceIDs))
+		for i, id := range input.TraceIDs {
+			keys[i] = traceSourceKey{input.Org, input.Space, id}
+		}
+		// Lock in primary-key order across batches, without changing response order.
+		slices.SortFunc(keys, compareSourceKeys)
+		var err error
+		retired, err = s.migratedLocations(ctx, tx, slices.Compact(keys), true)
+		if err != nil {
+			return result, err
+		}
+	}
 	for _, id := range input.TraceIDs {
 		key := traceSourceKey{input.Org, input.Space, id}
+		if retired[traceEvidenceArtifact{trace: key}] {
+			continue
+		}
 		ownership, err := s.readOwnership(ctx, tx, key, false)
 		if err != nil {
 			return result, err
@@ -633,7 +697,13 @@ func (s traceDeletionStore) transition(ctx context.Context, tx *sql.Tx, op strin
 		}
 		artifactKeys := make([]traceSourceKey, 0, len(artifacts))
 		for _, artifact := range artifacts {
-			artifactKeys = append(artifactKeys, artifact.trace)
+			mixed, err := s.mixedLocation(ctx, tx, artifact)
+			if err != nil {
+				return result, err
+			}
+			if mixed {
+				artifactKeys = append(artifactKeys, artifact.trace)
+			}
 		}
 		selected, err := s.selectOwned(ctx, tx, in.deletionAgent, command.TraceIDs, artifactKeys)
 		if err != nil {
